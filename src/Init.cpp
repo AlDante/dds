@@ -359,7 +359,8 @@ void InitConstants()
       groupData[ris].sequence[g] = 0;
       groupData[ris].fullseq[g] = topBitRank;
       groupData[ris].gap[g] =
-        topside[topBitNo] & botside[ groupData[ris].rank[g - 1] ];
+        (g == 0 ? topside[topBitNo] :
+         (topside[topBitNo] & botside[ groupData[ris].rank[g - 1] ]));
     }
   }
 }
@@ -398,10 +399,6 @@ void InitDebugFiles()
     thrp->fileMoves.SetName(DDS_MOVES_PREFIX + send);
 #endif
   }
-
-#ifdef DDS_SCHEDULER
-  InitFileScheduler();
-#endif
 }
 
 

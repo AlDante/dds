@@ -26,13 +26,13 @@ engine itself.
 ### World representation
 
 `WorldMask`
-: a compact 64-bit set of active world indices.
+: a compact 64-bit set of active world indices (validated against `count > 64`).
 
 `ParsedWorld`
-: a concrete bridge deal in suit-string form.
+: a concrete bridge deal in suit-string form used at API, world-construction, and reporting boundaries.
 
 `BridgeState`
-: the searched bridge continuation state, combining:
+: the public bridge continuation state, combining:
 - remaining cards per world,
 - currently possible worlds,
 - side to move,
@@ -40,13 +40,24 @@ engine itself.
 - trump and trick-leader metadata,
 - current partial trick.
 
+`CompactWorld` / `FastBridgeState` (`src/alpha_mu_bridge.cpp`)
+: the zero-heap internal search representation compiled once at search entry:
+- `uint16_t suit[4][4]` bitboards matching DDS `remainCards` bit positions (`1u << (rank + 2)`),
+- incremental O(1) Zobrist hash updated via XOR on card removal, trick progression, and trick-winner transitions,
+- direct 32-byte binary `deal` construction (`MakeFastDDSDeal`) and bitwise union move generation.
+
 ### Value representation
 
-`OutcomeVector`
-: one score per world, with a validity mask.
+`FixedOutcomeValues` / `OutcomeVector`
+: stack-allocated 64-byte `alignas(64)` `int8_t[64]` per-world trick scores plus validity mask. On Apple Silicon (`__ARM_NEON`), `Dominates`, `MinWith`, `WinsAll`, and `Mean` execute as vectorized 16-lane `int8x16_t` NEON kernels with zero heap allocations.
 
 `ParetoFront`
-: a non-dominated set of `OutcomeVector` values.
+: a non-dominated set of `OutcomeVector` values maintained with in-place swap-remove insertion.
+
+### DDS leaf evaluation & caching
+
+`DDSDealCacheKey` / `BridgeDDSLeafCache`
+: a lossless 40-byte binary deal bijection (`uint64_t cards[4]` + `meta`) backed by a thread-safe 256-stripe, 2-way set-associative exact score cache. Unique leaf cache misses are solved directly via binary `SolveBoard` and dispatched in parallel across M1 Max performance cores (`dispatch_apply` with `QOS_CLASS_USER_INITIATED`) using deterministic `worldIndex % workers` slot affinity to preserve per-thread DDS `TransTableL` reuse.
 
 This is the algorithmic heart of alpha-mu. The solver does not back up a single
 scalar score. It backs up a front of incomparable world-score vectors.

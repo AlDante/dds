@@ -133,14 +133,14 @@ namespace alpha_mu
   // ========================================================================
 
   ZobristTable gZobrist;
-  static bool gZobristInitialized = false;
+  static once_flag gZobristInitOnce;
 
   void InitZobrist()
   {
-    if (gZobristInitialized)
-      return;
-    gZobrist.Init();
-    gZobristInitialized = true;
+    call_once(gZobristInitOnce, []()
+    {
+      gZobrist.Init();
+    });
   }
 
   unsigned long long HashBridgeState(const BridgeState& state)
@@ -212,18 +212,22 @@ namespace alpha_mu
     mask = cap - 1;
     stored = 0;
     table.resize(cap);
+    arena.reserve(min(cap, 4096U));
   }
 
   void BridgeTranspositionTable::Clear()
   {
     for (unsigned i = 0; i < capacity; i++)
       table[i].occupied = false;
+    arena.clear();
     stored = 0;
   }
 
   const ParetoFront* BridgeTranspositionTable::Probe(
       unsigned long long hash,
-      unsigned long long worldMaskBits) const
+      unsigned long long worldMaskBits,
+      std::uint8_t depth,
+      TTBoundType requiredBound) const
   {
     unsigned idx = static_cast<unsigned>(hash) & mask;
     // Linear probing with limited search
@@ -234,7 +238,14 @@ namespace alpha_mu
       if (! e.occupied)
         return nullptr;
       if (e.hash == hash && e.worldMaskBits == worldMaskBits)
-        return &e.front;
+      {
+        if (e.boundType == requiredBound &&
+            (e.depth == depth || e.depth == kTTExactTerminalDepth))
+        {
+          return &arena[e.frontIndex];
+        }
+        return nullptr;
+      }
     }
     return nullptr;
   }
@@ -260,9 +271,14 @@ namespace alpha_mu
   void BridgeTranspositionTable::Store(
       unsigned long long hash,
       unsigned long long worldMaskBits,
-      const ParetoFront& front)
+      const ParetoFront& front,
+      std::uint8_t depth,
+      TTBoundType boundType)
   {
     unsigned idx = static_cast<unsigned>(hash) & mask;
+    unsigned replaceSlot = idx;
+    std::uint8_t shallowestDepth = 255U;
+
     // Linear probing: find empty or matching slot within 4 steps
     for (unsigned i = 0; i < 4; i++)
     {
@@ -272,22 +288,38 @@ namespace alpha_mu
       {
         e.hash = hash;
         e.worldMaskBits = worldMaskBits;
-        e.front = front;
+        e.frontIndex = static_cast<std::uint32_t>(arena.size());
+        arena.push_back(front);
+        e.depth = depth;
+        e.boundType = boundType;
         e.occupied = true;
         stored++;
         return;
       }
       if (e.hash == hash && e.worldMaskBits == worldMaskBits)
       {
-        e.front = front;
+        if (depth >= e.depth ||
+            (boundType == TT_BOUND_EXACT && e.boundType != TT_BOUND_EXACT))
+        {
+          arena[e.frontIndex] = front;
+          e.depth = depth;
+          e.boundType = boundType;
+        }
         return;
       }
+      if (e.depth < shallowestDepth)
+      {
+        shallowestDepth = e.depth;
+        replaceSlot = slot;
+      }
     }
-    // All 4 slots occupied — replace the first one
-    const unsigned slot = idx;
-    table[slot].hash = hash;
-    table[slot].worldMaskBits = worldMaskBits;
-    table[slot].front = front;
+    // All 4 slots occupied — replace the shallowest slot in place
+    BridgeTTEntry& victim = table[replaceSlot];
+    victim.hash = hash;
+    victim.worldMaskBits = worldMaskBits;
+    arena[victim.frontIndex] = front;
+    victim.depth = depth;
+    victim.boundType = boundType;
   }
 
 
@@ -821,8 +853,10 @@ double BenchmarkProgressIntervalSeconds()
 
     return BenchmarkCheckpointIntervalSeconds();
   }
-void MaybeReportBenchmarkBoardProgress(
-    const BridgeState& state,
+void MaybeReportBenchmarkBoardProgressCounts(
+    const unsigned activeWorlds,
+    const unsigned currentTrickSize,
+    const int playerToMove,
     const int tricksRemaining,
     const SearchExecutionContext& context)
   {
@@ -864,16 +898,26 @@ void MaybeReportBenchmarkBoardProgress(
          << " dds_leaf_calls=" << progress->ddsLeafCalls
          << " dds_leaf_seconds=" << progress->ddsLeafSeconds
          << " tricks_remaining=" << tricksRemaining
-         << " active_worlds=" << state.possibleWorlds.PopCount()
-         << " current_trick_size=" << state.currentTrick.size()
-         << " player=" << state.playerToMove
+         << " active_worlds=" << activeWorlds
+         << " current_trick_size=" << currentTrickSize
+         << " player=" << playerToMove
          << endl;
 
-    do
-    {
+    while (progress->nextReportSeconds <= boardElapsed)
       progress->nextReportSeconds += progress->reportIntervalSeconds;
-    }
-    while (boardElapsed >= progress->nextReportSeconds);
+  }
+
+void MaybeReportBenchmarkBoardProgress(
+    const BridgeState& state,
+    const int tricksRemaining,
+    const SearchExecutionContext& context)
+  {
+    MaybeReportBenchmarkBoardProgressCounts(
+      state.possibleWorlds.PopCount(),
+      static_cast<unsigned>(state.currentTrick.size()),
+      state.playerToMove,
+      tricksRemaining,
+      context);
   }
 DDSVsAlphaMuComparison CompareDDSAndAlphaMu(
     const string& handFile,

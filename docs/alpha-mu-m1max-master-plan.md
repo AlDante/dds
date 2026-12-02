@@ -1,5 +1,6 @@
 # Alpha-Mu Complete Implementation & M1 Max Master Performance Plan
 
+
 **Target Platform:** Apple M1 Max (8 Performance cores + 2 Efficiency cores, 32 GB unified memory, 128-byte L1/L2 cache lines, ARM64 NEON, macOS Apple Clang + GCD).  
 **Portability Policy:** Portability to non-Apple-Silicon architectures is explicitly **not** required for performance wins.  
 **Priority Order:** 1. Correctness & thread safety → 2. Maximum M1 Max performance → 3. Readability & synchronized documentation.
@@ -243,17 +244,17 @@ Every phase follows the strict engineering loop:
 
 ---
 
-## 3. Summary of Expected Impact by Phase
+## 3. Summary of Expected & Measured Impact by Phase
 
-| Phase | Primary Focus | Expected Speedup / Impact | Risk |
+| Phase | Primary Focus | Status & Measured / Expected Impact | Risk |
 |---|---|---|---|
-| **Phase 0** | Correctness, races, TT depth, C++17 | Correctness foundation (neutral perf) | Low |
-| **Phase 1** | Binary DDS API + 8 P-core GCD leaves + leaf cache | **5x–7x wall-clock speedup** on single-hand solves | Low–Med |
-| **Phase 2** | Bitboard `CompactWorld` + NEON `OutcomeVector` + O(1) Zobrist | **5x–10x faster world-gen**, **10x–30x faster tree nodes** | Medium |
-| **Phase 3** | Contract-target zero-window DDS + card equivalence + move ordering + TT bounds | **5x–20x fewer nodes & faster leaves** (enables depth 3–5) | Medium |
-| **Phase 4** | Parallel alpha-mu tree (YBWC) + striped TT + 32 GB RAM tuning | **2x–4x additional multi-core scaling** at deeper depths | Med–High |
-| **Phase 5** | M1 Max DDS re-profile + TT alignment/prefetch + Alpha-Mu PGO | **10%–25% additional wall-time gain** | Low–Med |
-| **Phase 6** | >64 worlds + standalone production CLI + build cleanup | Complete production usability | Low |
-| **Phase 7** | Docs, diagrams, Doxygen, full sanitizer & acceptance gate | Maintainability & long-term reliability | Low |
+| **Phase 0** | Correctness, races, TT depth, C++17 | **Completed & Verified** — ASan/UBSan/TSan clean across `regression_api` + 96-test `alpha_mu` suite | Low |
+| **Phase 1** | Binary DDS API + 8 P-core GCD leaves + leaf cache + TT affinity | **Completed & Verified** — **4.95x** DDS leaf speedup (`16.45 s` → `3.32 s` on `play_board3_depth2_w32`) | Low–Med |
+| **Phase 2** | Bitboard `FastBridgeState` + NEON `OutcomeVector` + O(1) Zobrist + fast world sort | **Completed & Verified** — **8.70x** world-gen (`5.37 s` → `0.62 s`), **6.48x** tree (`0.56 s` → `0.087 s`), **5.52x** end-to-end (`22.39 s` → `4.06 s`) | Medium |
+| **Phase 3** | Contract-target zero-window DDS + card equivalence + move ordering + TT bounds | **Next** — **5x–20x fewer nodes & faster leaves** (enables depth 3–5) | Medium |
+| **Phase 4** | Parallel alpha-mu tree (YBWC) + striped TT + 32 GB RAM tuning | Planned — **2x–4x additional multi-core scaling** at deeper depths | Med–High |
+| **Phase 5** | M1 Max DDS re-profile + TT alignment/prefetch + Alpha-Mu PGO | Planned — **10%–25% additional wall-time gain** | Low–Med |
+| **Phase 6** | >64 worlds + standalone production CLI + build cleanup | Planned — Complete production usability | Low |
+| **Phase 7** | Docs, diagrams, Doxygen, full sanitizer & acceptance gate | Ongoing — Maintainability & long-term reliability | Low |
 
-**Recommended Immediate Next Task:** Start with **Phase 0** (small, surgical correctness/race fixes + TSan verification), followed immediately by **Phase 1** (direct binary `SolveBoard` + 8 P-core GCD leaf dispatch with world-to-thread TT affinity), which will deliver the largest immediate wall-clock speedup on real hands with minimal risk.
+**Recommended Immediate Next Task:** Proceed to **Phase 3** (contract-target zero-window DDS objective mode, equivalent-card collapsing in move generation, internal move ordering, and TT upper/lower bounds across iterative deepening).

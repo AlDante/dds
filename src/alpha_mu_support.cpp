@@ -11,6 +11,11 @@
 
 #include <cctype>
 #include <fstream>
+#include <thread>
+
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+#endif
 
 namespace alpha_mu
 {
@@ -271,11 +276,43 @@ namespace alpha_mu
     return context;
   }
 
+  unsigned DetectAlphaMuLeafWorkerCount(const int baseThreadId)
+  {
+    DDSInfo info;
+    memset(&info, 0, sizeof(info));
+    GetDDSInfo(&info);
+
+    const int configuredThreads = max(1, info.noOfThreads);
+    const int clampedBase = max(0, baseThreadId);
+    if (clampedBase >= configuredThreads)
+      return 1U;
+    const unsigned availableDDSThreads = static_cast<unsigned>(
+      configuredThreads - clampedBase);
+
+    unsigned preferredCores = max(1U, thread::hardware_concurrency());
+#ifdef __APPLE__
+    int pCores = 0;
+    size_t pCoresLen = sizeof(pCores);
+    if (sysctlbyname("hw.perflevel0.physicalcpu", &pCores, &pCoresLen,
+          nullptr, 0) == 0 && pCores > 0)
+    {
+      preferredCores = static_cast<unsigned>(pCores);
+    }
+#endif
+    return max(1U, min(availableDDSThreads, preferredCores));
+  }
+
   void EnableDefaultDecisionPointBridgeSearchControls(
     SearchExecutionContext& context)
   {
     context.bridgeSearch.enableAncestorCuts = true;
     context.bridgeSearch.requireExactTTFronts = true;
+    if (context.parallelMode == ALPHA_MU_PARALLEL_SERIAL &&
+        context.ddsThreadId >= 0)
+    {
+      context.leafWorkers = static_cast<int>(
+        DetectAlphaMuLeafWorkerCount(context.ddsThreadId));
+    }
   }
 
   AlphaMuBenchmarkOptions NormalizeAlphaMuBenchmarkOptions(
@@ -652,11 +689,24 @@ namespace alpha_mu
 
   int RankOrder(const char rank)
   {
-    const string order = "23456789TJQKA";
-    const size_t pos = order.find(rank);
-    if (pos == string::npos)
-      throw runtime_error("Unknown card rank");
-    return static_cast<int>(pos);
+    switch (rank)
+    {
+      case '2': return 0;
+      case '3': return 1;
+      case '4': return 2;
+      case '5': return 3;
+      case '6': return 4;
+      case '7': return 5;
+      case '8': return 6;
+      case '9': return 7;
+      case 'T': return 8;
+      case 'J': return 9;
+      case 'Q': return 10;
+      case 'K': return 11;
+      case 'A': return 12;
+      default:
+        throw runtime_error("Unknown card rank");
+    }
   }
 
   int RankValue(const char rank)
@@ -666,10 +716,10 @@ namespace alpha_mu
 
   char RankFromDDSValue(const int value)
   {
-    const string order = "23456789TJQKA";
+    static constexpr char kOrder[] = "23456789TJQKA";
     if (value < 2 || value > 14)
       throw runtime_error("Unknown DDS rank value");
-    return order[static_cast<unsigned>(value - 2)];
+    return kOrder[static_cast<unsigned>(value - 2)];
   }
 
   unsigned WorldCardCount(const ParsedWorld& world)
@@ -693,25 +743,80 @@ namespace alpha_mu
     return count;
   }
 
+  bool ParsedWorldLess(const ParsedWorld& left, const ParsedWorld& right)
+  {
+    for (int seat = 0; seat < 4; seat++)
+    {
+      for (int suit = 0; suit < 4; suit++)
+      {
+        const int cmp = left.suits[seat][suit].compare(right.suits[seat][suit]);
+        if (cmp != 0)
+          return cmp < 0;
+      }
+    }
+    return false;
+  }
+
+  bool ParsedWorldEqual(const ParsedWorld& left, const ParsedWorld& right)
+  {
+    for (int seat = 0; seat < 4; seat++)
+    {
+      for (int suit = 0; suit < 4; suit++)
+      {
+        if (left.suits[seat][suit] != right.suits[seat][suit])
+          return false;
+      }
+    }
+    return true;
+  }
+
   string SerializePBNWorld(const ParsedWorld& world)
   {
-    ostringstream oss;
-    oss << "N:";
+    char buf[128];
+    size_t pos = 0U;
+    buf[pos++] = 'N';
+    buf[pos++] = ':';
 
     for (int seat = 0; seat < 4; seat++)
     {
       if (seat != 0)
-        oss << " ";
+        buf[pos++] = ' ';
 
       for (int suit = 0; suit < 4; suit++)
       {
         if (suit != 0)
-          oss << ".";
-        oss << world.suits[seat][suit];
+          buf[pos++] = '.';
+        const string& s = world.suits[seat][suit];
+        const size_t len = s.size();
+        if (len != 0U)
+        {
+          if (pos + len < sizeof(buf))
+          {
+            memcpy(buf + pos, s.data(), len);
+            pos += len;
+          }
+          else
+          {
+            ostringstream oss;
+            oss << "N:";
+            for (int st = 0; st < 4; st++)
+            {
+              if (st != 0)
+                oss << " ";
+              for (int su = 0; su < 4; su++)
+              {
+                if (su != 0)
+                  oss << ".";
+                oss << world.suits[st][su];
+              }
+            }
+            return oss.str();
+          }
+        }
       }
     }
 
-    return oss.str();
+    return string(buf, pos);
   }
 
   string SeatName(const int seat)
@@ -1090,6 +1195,37 @@ namespace alpha_mu
 
   void SortSuitCards(string& cards)
   {
+    if (cards.size() <= 1U)
+      return;
+
+    std::uint16_t mask = 0U;
+    bool uniqueMask = true;
+    for (size_t i = 0U; i < cards.size(); i++)
+    {
+      const std::uint16_t bit = static_cast<std::uint16_t>(
+        1U << static_cast<unsigned>(RankValue(cards[i])));
+      if ((mask & bit) != 0U)
+      {
+        uniqueMask = false;
+        break;
+      }
+      mask = static_cast<std::uint16_t>(mask | bit);
+    }
+
+    if (uniqueMask)
+    {
+      static constexpr char kOrder[] = "23456789TJQKA";
+      unsigned m = static_cast<unsigned>(mask);
+      size_t out = 0U;
+      while (m != 0U)
+      {
+        const unsigned rv = 31U - static_cast<unsigned>(__builtin_clz(m));
+        cards[out++] = kOrder[rv - 2U];
+        m &= ~(1U << rv);
+      }
+      return;
+    }
+
     sort(cards.begin(), cards.end(),
       [](const char left, const char right)
       {
@@ -1222,14 +1358,39 @@ namespace alpha_mu
     const BridgeInformationState& information,
     vector<HiddenCardCandidate>& hiddenCards)
   {
-    map<string, int> playedBySeat;
-    CollectPlayedCards(information, playedBySeat);
+    int playedByCard[52];
+    for (int i = 0; i < 52; i++)
+      playedByCard[i] = -1;
+
+    for (unsigned i = 0; i < information.playHistory.size(); i++)
+    {
+      const BridgeMove& m = information.playHistory[i].move;
+      if (m.suit >= 0 && m.suit < 4)
+        playedByCard[m.suit * 13 + RankOrder(m.rank)] = information.playHistory[i].player;
+    }
+    for (unsigned i = 0; i < information.currentTrickHistory.size(); i++)
+    {
+      const BridgeMove& m = information.currentTrickHistory[i].move;
+      if (m.suit >= 0 && m.suit < 4)
+      {
+        playedByCard[m.suit * 13 + RankOrder(m.rank)] =
+          information.currentTrickHistory[i].player;
+      }
+    }
+
+    unsigned hiddenMask = 0U;
+    for (unsigned i = 0; i < hiddenSeats.size(); i++)
+      hiddenMask |= SeatBit(hiddenSeats[i]);
+
     for (unsigned i = 0; i < hiddenCards.size(); i++)
     {
-      const string key = CardKey(hiddenCards[i].card);
-      map<string, int>::const_iterator it = playedBySeat.find(key);
-      if (it != playedBySeat.end() && VectorContainsSeat(hiddenSeats, it->second))
-        hiddenCards[i].allowedSeatsMask = SeatBit(it->second);
+      const BridgeMove& m = hiddenCards[i].card;
+      if (m.suit >= 0 && m.suit < 4)
+      {
+        const int owner = playedByCard[m.suit * 13 + RankOrder(m.rank)];
+        if (owner >= 0 && (hiddenMask & SeatBit(owner)) != 0U)
+          hiddenCards[i].allowedSeatsMask = SeatBit(owner);
+      }
     }
   }
 
@@ -1252,11 +1413,7 @@ namespace alpha_mu
   void SortConstructedWorlds(
     vector<ParsedWorld>& worlds)
   {
-    sort(worlds.begin(), worlds.end(),
-      [](const ParsedWorld& left, const ParsedWorld& right)
-      {
-        return SerializePBNWorld(left) < SerializePBNWorld(right);
-      });
+    sort(worlds.begin(), worlds.end(), ParsedWorldLess);
   }
 
   void PrepareHistoryDerivedConstruction(

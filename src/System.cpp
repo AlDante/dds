@@ -15,6 +15,7 @@
 
 #ifdef __APPLE__
 #include <pthread.h>
+#include <sys/sysctl.h>
 #endif
 
 #include "SolveBoard.h"
@@ -222,25 +223,18 @@ void System::GetHardware(
 #endif
 
 #ifdef __APPLE__
-  // The code for Mac OS X was suggested by Matthew Kidd.
-
-  // This is physical memory, rather than "free" memory as below 
-  // for Linux.  Always leave 0.5 GB for the OS and other stuff. 
-  // It would be better to find free memory (how?) but in practice 
-  // the number of cores rather than free memory is almost certainly 
-  // the limit for Macs which have  standardized hardware (whereas 
-  // say a 32 core Linux server is hardly unusual).
-  FILE * fifo = popen("sysctl -n hw.memsize", "r");
-  if (fifo != NULL)
+  // Query physical memory directly via sysctlbyname rather than spawning
+  // a shell subprocess with popen("sysctl -n hw.memsize").
+  unsigned long long memBytes = 0ULL;
+  size_t memBytesLen = sizeof(memBytes);
+  if (sysctlbyname("hw.memsize", &memBytes, &memBytesLen, nullptr, 0) == 0 &&
+      memBytes > 0ULL)
   {
-    const int scanRes = fscanf(fifo, "%llu", &kilobytesFree);
-    (void) pclose(fifo);
-    if (scanRes != 1)
-      kilobytesFree = 0;
+    kilobytesFree = memBytes;
   }
 
   if (kilobytesFree == 0)
-    kilobytesFree = 1024ULL * 1024ULL;
+    kilobytesFree = 1024ULL * 1024ULL * 1024ULL;
 
   kilobytesFree /= 1024;
   if (kilobytesFree > 500000)
@@ -814,7 +808,9 @@ string System::GetThreading(int& thr) const
 string System::GetThreadSizes(char (&sizes)[128]) const
 {
   int l = 0, s = 0;
-  for (unsigned i = 0; i < static_cast<unsigned>(numThreads); i++)
+  const unsigned allocated = min(static_cast<unsigned>(max(0, numThreads)),
+    memory.NumThreads());
+  for (unsigned i = 0; i < allocated; i++)
   {
     if (memory.ThreadSize(i) == "S")
       s++;
@@ -869,9 +865,10 @@ string System::str(DDSInfo * info) const
   ss << left << setw(17) << "Number of cores" <<
     setw(16) << right << info->numCores << "\n";
 
-  info->noOfThreads = numThreads;
+  info->noOfThreads = static_cast<int>(
+    min(static_cast<unsigned>(max(0, numThreads)), memory.NumThreads()));
   ss << left << setw(17) << "Number of threads" <<
-    setw(16) << right << numThreads << "\n";
+    setw(16) << right << info->noOfThreads << "\n";
 
   const string strThrSizes = System::GetThreadSizes(info->threadSizes);
   ss << left << setw(13) << "Thread sizes" <<

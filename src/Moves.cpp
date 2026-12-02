@@ -21,6 +21,8 @@
 #include "Moves.h"
 #include "debug.h"
 
+using namespace std;
+
 #ifdef DDS_MOVES
   #define MG_REGISTER(a, b) lastCall[currTrick][b] = a
 #else

@@ -86,17 +86,20 @@
 
 #include <new>
 #include <iomanip>
+#include <mutex>
 #include <sstream>
 #include <math.h>
 
 #include "TransTableL.h"
 #include "debug.h"
 
+using namespace std;
+
 
 extern unsigned char cardRank[16];
 extern char relRank[8192][15];
 
-static bool _constantsSet = false;
+static std::once_flag _constantsOnce;
 static int TTlowestRank[8192];
 static unsigned maskBytes[8192][DDS_SUITS][TT_BYTES];
 
@@ -108,11 +111,10 @@ static vector<string> players =
 
 TransTableL::TransTableL()
 {
-  if (! _constantsSet)
+  std::call_once(_constantsOnce, [this]()
   {
-    _constantsSet = true;
-    TransTableL::SetConstants();
-  }
+    this->SetConstants();
+  });
 
   poolp = nullptr;
   pagesDefault = NUM_PAGES_DEFAULT;

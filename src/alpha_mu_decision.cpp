@@ -139,23 +139,26 @@ namespace alpha_mu
       result.worldExplanation = pipeline.explanation;
       result.activeWorldIndices = pipeline.activeWorldIndices;
       result.activeWorldSerializations.clear();
+      result.activeWorldSerializations.reserve(pipeline.activeWorlds.size());
       for (unsigned i = 0; i < pipeline.activeWorlds.size(); i++)
       {
         result.activeWorldSerializations.push_back(
           SerializePBNWorld(pipeline.activeWorlds[i]));
       }
 
-      set<unsigned> activeIndexSet(pipeline.activeWorldIndices.begin(),
-        pipeline.activeWorldIndices.end());
+      const string survivedMsg(
+        "survived into the compacted decision-point world set searched by alpha-mu");
+      const string inactiveMsg(
+        "not active in the compacted decision-point world set searched by alpha-mu");
       for (unsigned i = 0; i < result.worldExplanation.worlds.size(); i++)
       {
         WorldExplanation& world = result.worldExplanation.worlds[i];
-        world.accepted = (activeIndexSet.find(world.worldIndex) !=
-          activeIndexSet.end());
+        world.accepted = binary_search(
+          pipeline.activeWorldIndices.begin(),
+          pipeline.activeWorldIndices.end(),
+          world.worldIndex);
         AddWorldExplanationStep(world, "decision_world_set", world.accepted,
-          (world.accepted ?
-            "survived into the compacted decision-point world set searched by alpha-mu" :
-            "not active in the compacted decision-point world set searched by alpha-mu"));
+          (world.accepted ? survivedMsg : inactiveMsg));
       }
     }
 
@@ -433,9 +436,8 @@ namespace alpha_mu
     for (unsigned i = 0; i < information.biddingConstraints.size(); i++)
       result.biddingConstraintTexts.push_back(
         ConstraintToString(information.biddingConstraints[i]));
-    const HistoryDerivedConstructionExplanation constructorExplanation =
-      ExplainHistoryDerivedConstruction(spec, information);
-    result.constructorStats = constructorExplanation.stats;
+    result.constructorStats =
+      ComputeHistoryDerivedConstructionStats(spec, information);
 
     DecisionWorldPipelineResult decisionWorldPipeline;
     const BridgeState state = MakeBridgeStateFromInformationState(
@@ -486,9 +488,14 @@ namespace alpha_mu
       (request.depth <= 0 || request.depth > tricksRemaining)
       ? tricksRemaining : request.depth;
 
-    SetMaxThreads(0);
+    DDSInfo ddsInfo;
+    memset(&ddsInfo, 0, sizeof(ddsInfo));
+    GetDDSInfo(&ddsInfo);
+    if (ddsInfo.noOfThreads < 8)
+      SetMaxThreads(0);
     InitZobrist();
     BridgeTranspositionTable tt(1U << 20);
+    BridgeDDSLeafCache leafCache(1U << 16);
     BridgeTTStats ttStats;
     BenchmarkBoardProgressContext progress;
     progress.totalStart = searchStart;
@@ -498,6 +505,7 @@ namespace alpha_mu
     SearchExecutionContext context;
     EnableDefaultDecisionPointBridgeSearchControls(context);
     context.benchmarkProgress = &progress;
+    context.ddsLeafCache = &leafCache;
     SetActiveBridgeSearchStats(&result.bridgeSearchStats);
 
     BridgeRootReport bestReport(state.possibleWorlds.count);
@@ -513,7 +521,6 @@ namespace alpha_mu
         if (d > 1 && elapsed > request.timeBudgetSeconds)
           break;
 
-        tt.Clear();
         BridgeTTStats iterStats;
         const BridgeRootReport report = AnalyzeBridgeRootWithTT(
           state, d, context, &tt, &iterStats, prevReport);
@@ -521,6 +528,7 @@ namespace alpha_mu
         ttStats.probes += iterStats.probes;
         ttStats.hits += iterStats.hits;
         ttStats.stores += iterStats.stores;
+        ttStats.collisions += iterStats.collisions;
 
         bestReport = report;
         bestDepth = d;

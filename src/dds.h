@@ -30,6 +30,8 @@
 // Thread memory configuration moved to TTConfig.h
 // Override at compile time (-D flags) or runtime (env vars).
 #include <atomic>
+#include <cstddef>
+#include <cstdint>
 #include <mutex>
 
 #include "TTConfig.h"
@@ -129,6 +131,15 @@ union moveType {
 
 
 static_assert(sizeof(moveType) == 8, "moveType should remain compact");
+static_assert(sizeof(short) == 2, "moveType expects 16-bit short fields");
+static_assert(offsetof(moveType, suit) == 0, "moveType::suit must start at byte 0");
+static_assert(offsetof(moveType, rank) == 2, "moveType::rank must start at byte 2");
+static_assert(offsetof(moveType, sequence) == 4, "moveType::sequence must start at byte 4");
+static_assert(offsetof(moveType, weight) == 6, "moveType::weight must occupy most-significant 16 bits on little-endian");
+#if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__)
+static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__,
+  "moveType 64-bit raw CAS comparison requires little-endian byte order");
+#endif
 
 /** @brief Small move list and cursor for one trick depth and relative hand. */
 struct movePlyType

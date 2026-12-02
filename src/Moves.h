@@ -18,8 +18,6 @@
 #include "dds.h"
 #include "../include/dll.h"
 
-using namespace std;
-
 
 /*
   Move-generation function identifiers recorded by the optional DDS_MOVES
@@ -155,7 +153,7 @@ class Moves
     MGtype lastCall[13][DDS_HANDS];
 
     /* Human-readable names matching MGtype for reports. */
-    string funcName[MG_SIZE];
+    std::string funcName[MG_SIZE];
 
     /* Aggregate counters for one statistics bucket. */
     struct moveStatType
@@ -261,7 +259,7 @@ class Moves
       const int trump) const;
 
     /* Render one move list as formatted text. */
-    string PrintMove(const movePlyType& mply) const;
+    std::string PrintMove(const movePlyType& mply) const;
 
     /* Dispatch to the currently selected small-N sorter implementation. */
     void SortMoves();
@@ -274,16 +272,16 @@ class Moves
       const int len) const;
 
     /* Format an average hit/length pair for reports. */
-    string AverageString(const moveStatType& statp) const;
+    std::string AverageString(const moveStatType& statp) const;
 
     /* Format the full per-generator statistics line used in reports. */
-    string FullAverageString(const moveStatType& statp) const;
+    std::string FullAverageString(const moveStatType& statp) const;
 
     /* Render a trick-by-trick statistics matrix. */
-    string PrintTrickTable(const moveStatType tablep[][DDS_HANDS]) const;
+    std::string PrintTrickTable(const moveStatType tablep[][DDS_HANDS]) const;
 
     /* Render a generator-family statistics table. */
-    string PrintFunctionTable(const moveStatsType& tablep) const;
+    std::string PrintFunctionTable(const moveStatsType& tablep) const;
 
   public:
     /* Construct an empty move-generation context and initialize report tables. */
@@ -415,7 +413,7 @@ class Moves
       int numMoves);
 
     /* Render one move list as formatted diagnostic text. */
-    string PrintMoves(
+    std::string PrintMoves(
       const int trick,
       const int relHand) const;
 
@@ -425,16 +423,16 @@ class Moves
       const int relHand);
 
     /* Render the last provisional trick as a single text line. */
-    string TrickToText(const int trick) const;
+    std::string TrickToText(const int trick) const;
 
     /* Print aggregate hit-position statistics. */
-    void PrintTrickStats(ofstream& fout) const;
+    void PrintTrickStats(std::ofstream& fout) const;
 
     /* Print per-trick and per-generator breakdown statistics. */
-    void PrintTrickDetails(ofstream& fout) const;
+    void PrintTrickDetails(std::ofstream& fout) const;
 
     /* Print whole-search generator-family statistics. */
-    void PrintFunctionStats(ofstream& fout) const;
+    void PrintFunctionStats(std::ofstream& fout) const;
 };
 
 #endif

@@ -279,18 +279,32 @@ int DumpInput(
 
   if (dl.trump == DDS_NOTRUMP)
     fout << "N\n";
-  else
+  else if (dl.trump >= 0 && dl.trump < DDS_SUITS)
     fout << cardSuit[dl.trump] << "\n";
-  fout << "first=" << cardHand[dl.first] << "\n";
+  else
+    fout << dl.trump << " (invalid)\n";
+
+  if (dl.first >= 0 && dl.first < DDS_HANDS)
+    fout << "first=" << cardHand[dl.first] << "\n";
+  else
+    fout << "first=" << dl.first << " (invalid)\n";
 
   unsigned short ranks[4][4];
 
   for (int k = 0; k <= 2; k++)
     if (dl.currentTrickRank[k] != 0)
     {
-      fout << "index=" << k << 
-        " currentTrickSuit=" << cardSuit[dl.currentTrickSuit[k]] <<
-        " currentTrickRank= " << cardRank[dl.currentTrickRank[k]] << "\n";
+      fout << "index=" << k << " currentTrickSuit=";
+      if (dl.currentTrickSuit[k] >= 0 && dl.currentTrickSuit[k] < DDS_SUITS)
+        fout << cardSuit[dl.currentTrickSuit[k]];
+      else
+        fout << dl.currentTrickSuit[k] << "(invalid)";
+      fout << " currentTrickRank= ";
+      if (dl.currentTrickRank[k] >= 0 && dl.currentTrickRank[k] < 16)
+        fout << cardRank[dl.currentTrickRank[k]];
+      else
+        fout << dl.currentTrickRank[k] << "(invalid)";
+      fout << "\n";
     }
 
   for (int h = 0; h < DDS_HANDS; h++)

@@ -14,6 +14,7 @@
 #include <string>
 
 #include "Scheduler.h"
+#include "debug.h"
 
 
 Scheduler::Scheduler() :
@@ -80,7 +81,7 @@ void Scheduler::InitTimes()
   timeDepth.Init("Trace depth", 60);
   timeStrength.Init("Evenness", 60);
   timeFanout.Init("Fanout", 100);
-  timeThread.Init("Threads", numThreads);
+  timeThread.Init("Threads", static_cast<unsigned>(numThreads));
 
   timeGroupActualStrain.Init("Group actual suit/NT", 2);
   timeGroupPredStrain.Init("Group predicted suit/NT", 2);
@@ -129,8 +130,8 @@ void Scheduler::RegisterThreads(
   threadToHand.resize(nu);
 
 #ifdef DDS_SCHEDULER
-  timeThread.Init("Threads", numThreads);
-  timersThread.resize(numThreads);
+  timeThread.Init("Threads", nu);
+  timersThread.resize(nu);
 #endif
 }
 
@@ -810,20 +811,22 @@ int Scheduler::NumGroups() const
 #ifdef DDS_SCHEDULER
 void Scheduler::StartThreadTimer(const int thrId)
 {
-  timersThread[thrId].Reset();
-  timersThread[thrId].Start();
+  const auto tu = static_cast<unsigned>(thrId);
+  timersThread[tu].Reset();
+  timersThread[tu].Start();
 }
 
 
 void Scheduler::EndThreadTimer(const int thrId)
 {
-  timersThread[thrId].End();
-  int timeUser = timersThread[thrId].UserTime();
+  const auto tu = static_cast<unsigned>(thrId);
+  timersThread[tu].End();
+  int timeUser = timersThread[tu].UserTime();
 
-  hands[ threadToHand[thrId] ].time = timeUser;
-  hands[ threadToHand[thrId] ].thread = thrId;
+  hands[ threadToHand[tu] ].time = timeUser;
+  hands[ threadToHand[tu] ].thread = thrId;
 
-  group[ threadCurrGroup[thrId] ].actual += timeUser;
+  group[ threadCurrGroup[tu] ].actual += timeUser;
 }
 
 
@@ -852,12 +855,12 @@ void Scheduler::EndBlockTimer()
       TimeStat ts;
       ts.Set(timeUser, timesq);
 
-      timeStrain.Add(hp->NTflag, ts);
-      timeRepeat.Add(hp->repeatNo, ts);
-      timeDepth.Add(hp->depth, ts);
-      timeStrength.Add(hp->strength, ts);
-      timeFanout.Add(hp->fanout, ts);
-      timeThread.Add(hp->thread, ts);
+      timeStrain.Add(static_cast<unsigned>(hp->NTflag), ts);
+      timeRepeat.Add(static_cast<unsigned>(hp->repeatNo), ts);
+      timeDepth.Add(static_cast<unsigned>(hp->depth), ts);
+      timeStrength.Add(static_cast<unsigned>(hp->strength), ts);
+      timeFanout.Add(static_cast<unsigned>(hp->fanout), ts);
+      timeThread.Add(static_cast<unsigned>(hp->thread), ts);
     }
 
     if (timeUser > blockMax)
@@ -877,7 +880,7 @@ void Scheduler::EndBlockTimer()
   for (int g = 0; g < numGroups; g++)
   {
     int head = group[g].head;
-    int NTflag = (hands[head].strain == 4 ? 1 : 0);
+    const unsigned NTflag = (hands[head].strain == 4 ? 1U : 0U);
 
     TimeStat ts;
 

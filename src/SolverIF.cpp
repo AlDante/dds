@@ -331,13 +331,12 @@ int SolveBoardInternal(
 
   thrp->iniDepth = cardCount - 4;
   int iniDepth = thrp->iniDepth;
-  int trick = (iniDepth + 3) >> 2;
+  int trick = 0;
   int handRelFirst = (48 - iniDepth) % 4;
   int handToPlay = handId(dl.first, handRelFirst);
   thrp->trickNodes = 0;
 
   thrp->lookAheadPos.handRelFirst = handRelFirst;
-  thrp->lookAheadPos.first[iniDepth] = dl.first;
   thrp->lookAheadPos.tricksMAX = 0;
 
   moveType mv = {{0, 0, 0, 0}};
@@ -382,6 +381,9 @@ int SolveBoardInternal(
   // ----------------------------------------------------------
   // More detailed initialization.
   // ----------------------------------------------------------
+
+  trick = (iniDepth + 3) >> 2;
+  thrp->lookAheadPos.first[iniDepth] = dl.first;
 
   if ((mode != 2) &&
       (((newDeal) && (! similarDeal)) ||

@@ -10,6 +10,9 @@
 #include "alpha_mu_core.h"
 #include "alpha_mu_tests.h"
 
+#include <atomic>
+#include <thread>
+
 namespace alpha_mu
 {
   using namespace std;
@@ -5164,6 +5167,260 @@ namespace alpha_mu
       Check(SameOutcome(frontNoTT.vectors[i], frontSecond.vectors[i]),
         "Second TT-backed search must produce identical outcome vectors");
     }
+
+    // Verify depth-tagged and bound-tagged TT soundness (C5)
+    BridgeTranspositionTable depthTT(64U);
+    const unsigned long long sampleHash = HashBridgeState(state);
+    const unsigned long long sampleMask = state.possibleWorlds.bits;
+    depthTT.Store(sampleHash, sampleMask, frontWithTT, 1U, TT_BOUND_EXACT);
+    Check(depthTT.Probe(sampleHash, sampleMask, 1U, TT_BOUND_EXACT) != NULL,
+      "Depth-1 exact TT entry should hit when probed at depth 1");
+    Check(depthTT.Probe(sampleHash, sampleMask, 2U, TT_BOUND_EXACT) == NULL,
+      "Depth-1 exact TT entry must not falsely hit when probed at depth 2");
+
+    depthTT.Store(sampleHash ^ 0x111ULL, sampleMask, frontWithTT, 2U,
+      TT_BOUND_LOWER);
+    Check(depthTT.Probe(sampleHash ^ 0x111ULL, sampleMask, 2U, TT_BOUND_EXACT) == NULL,
+      "Lower-bound TT entry must not falsely hit an exact probe");
+    Check(depthTT.Probe(sampleHash ^ 0x111ULL, sampleMask, 2U, TT_BOUND_LOWER) != NULL,
+      "Lower-bound TT entry should hit a matching lower-bound probe");
+
+    depthTT.Store(sampleHash ^ 0x222ULL, sampleMask, frontWithTT,
+      kTTExactTerminalDepth, TT_BOUND_EXACT);
+    Check(depthTT.Probe(sampleHash ^ 0x222ULL, sampleMask, 1U, TT_BOUND_EXACT) != NULL &&
+          depthTT.Probe(sampleHash ^ 0x222ULL, sampleMask, 4U, TT_BOUND_EXACT) != NULL,
+      "Terminal-exact TT entry should hit across all requested search depths");
+  }
+
+  static void TestPhase0ThreadSafetyAndCapacityGuards()
+  {
+    // C6: WorldMask capacity guard (>64 worlds rejected in both debug and release)
+    bool caughtOverflow = false;
+    try
+    {
+      (void) WorldMask::All(65U);
+    }
+    catch (const runtime_error&)
+    {
+      caughtOverflow = true;
+    }
+    Check(caughtOverflow,
+      "WorldMask::All(65) should reject world counts above 64");
+
+    // C1, C2: Concurrent InitZobrist + HashBridgeState + 8-worker SolveBoard
+    SetMaxThreads(8);
+    DDSInfo info;
+    memset(&info, 0, sizeof(info));
+    GetDDSInfo(&info);
+    const unsigned workerCount = static_cast<unsigned>(
+      max(1, min(8, info.noOfThreads)));
+
+    dealPBN dlPBN;
+    memset(&dlPBN, 0, sizeof(dlPBN));
+    dlPBN.trump = 0;
+    dlPBN.first = 0;
+    strcpy(dlPBN.remainCards,
+      "N:QJ6.K652.J85.T98 873.J97.AT764.Q4 K5.T83.KQ9.A7652 AT942.AQ4.32.KJ3");
+
+    const BridgeState state = MakeBridgeStateFromDDSDeal(dlPBN);
+    const unsigned long long expectedHash = HashBridgeState(state);
+
+    futureTricks refFut;
+    memset(&refFut, 0, sizeof(refFut));
+    CheckDDS(SolveBoardPBN(dlPBN, -1, 1, 1, &refFut, 0),
+      "Phase 0 reference SolveBoardPBN");
+    const int expectedScore = BestScore(refFut);
+
+    atomic<bool> failed(false);
+    vector<thread> workers;
+    workers.reserve(workerCount);
+    for (unsigned w = 0; w < workerCount; w++)
+    {
+      workers.emplace_back([w, &state, &dlPBN, expectedHash, expectedScore, &failed]()
+      {
+        for (int iter = 0; iter < 4; iter++)
+        {
+          InitZobrist();
+          const unsigned long long h = HashBridgeState(state);
+          if (h != expectedHash)
+          {
+            failed.store(true);
+            return;
+          }
+
+          futureTricks fut;
+          memset(&fut, 0, sizeof(fut));
+          const int ret = SolveBoardPBN(dlPBN, -1, 1, 1, &fut,
+            static_cast<int>(w));
+          if (ret != RETURN_NO_FAULT || BestScore(fut) != expectedScore)
+          {
+            failed.store(true);
+            return;
+          }
+        }
+      });
+    }
+    for (unsigned w = 0; w < workerCount; w++)
+      workers[w].join();
+
+    Check(! failed.load(),
+      "Concurrent InitZobrist, HashBridgeState, and SolveBoard across workers must be race-free and deterministic");
+  }
+
+  static void TestPhase1BinaryDealLeafCacheAndParallelParity()
+  {
+    SetMaxThreads(0);
+
+    dealPBN dlPBN;
+    memset(&dlPBN, 0, sizeof(dlPBN));
+    dlPBN.trump = 0;
+    dlPBN.first = 0;
+    strcpy(dlPBN.remainCards,
+      "N:QJ6.K652.J85.T98 873.J97.AT764.Q4 K5.T83.KQ9.A7652 AT942.AQ4.32.KJ3");
+
+    playTracePBN play;
+    memset(&play, 0, sizeof(play));
+    play.number = 34;
+    strcpy(play.cards,
+      "CTC4CACJH8H4HKH9D5DAD9D2S7S5S2SQD8D4DQD3H3HAH6H7C3C8CQC2S3SKSAS6HQH5");
+
+    const vector<PlayHistoryEvent> history =
+      ParsePBNPlayHistory(play, dlPBN.first, dlPBN.trump);
+    const BridgeState multiState = MakeBridgeStateFromPartialInformation(
+      dlPBN, SEAT_SOUTH, history, 16U);
+    Check(multiState.possibleWorlds.PopCount() >= 4U,
+      "Phase 1 test should construct at least 4 active partial-trick worlds");
+
+    // 1. Verify binary MakeDDSDeal matches SolveBoardPBN score on every world.
+    for (unsigned w = 0; w < multiState.worlds.size(); w++)
+    {
+      if (! multiState.possibleWorlds.Has(w))
+        continue;
+      const deal binDeal = MakeDDSDeal(multiState, multiState.worlds[w]);
+      const dealPBN pbnDeal = MakeDDSDealPBN(multiState, multiState.worlds[w]);
+
+      futureTricks futBin;
+      futureTricks futPBN;
+      memset(&futBin, 0, sizeof(futBin));
+      memset(&futPBN, 0, sizeof(futPBN));
+      CheckDDS(SolveBoard(binDeal, -1, 1, 1, &futBin, 0),
+        "Phase 1 binary SolveBoard");
+      CheckDDS(SolveBoardPBN(pbnDeal, -1, 1, 1, &futPBN, 0),
+        "Phase 1 PBN SolveBoardPBN");
+      Check(BestScore(futBin) == BestScore(futPBN),
+        "Binary MakeDDSDeal must produce the exact same DDS score as MakeDDSDealPBN");
+    }
+
+    // 2. Verify serial vs parallel MakeBridgeDDSLeafFront + BridgeDDSLeafCache hits.
+    SearchExecutionContext serialCtx;
+    serialCtx.leafWorkers = 1;
+    const ParetoFront serialFront = MakeBridgeDDSLeafFront(multiState, serialCtx);
+
+    BridgeDDSLeafCache cache(1U << 10);
+    SearchExecutionContext parallelCtx;
+    parallelCtx.leafWorkers = static_cast<int>(DetectAlphaMuLeafWorkerCount(0));
+    parallelCtx.ddsLeafCache = &cache;
+
+    const ParetoFront parallelCold = MakeBridgeDDSLeafFront(multiState, parallelCtx);
+    Check(serialFront.ToString() == parallelCold.ToString(),
+      "Parallel multi-world DDS leaf evaluation must match serial front bit-for-bit");
+    Check(cache.Misses() > 0ULL && cache.Hits() == 0ULL,
+      "First leaf pass should populate BridgeDDSLeafCache on misses");
+
+    const ParetoFront parallelWarm = MakeBridgeDDSLeafFront(multiState, parallelCtx);
+    Check(serialFront.ToString() == parallelWarm.ToString(),
+      "Warm BridgeDDSLeafCache leaf evaluation must match serial front bit-for-bit");
+    Check(cache.Hits() >= multiState.possibleWorlds.PopCount(),
+      "Second leaf pass must hit BridgeDDSLeafCache for every active world");
+  }
+
+  static void TestPhase2FastBridgeStateAndNEONFronts()
+  {
+    const unsigned wc = 37U;
+    const unsigned long long sparseBits = 0x1555555555ULL;
+    OutcomeVector a(wc);
+    OutcomeVector b(wc);
+    a.valid = WorldMask(wc, sparseBits);
+    b.valid = WorldMask(wc, sparseBits);
+    for (unsigned i = 0U; i < wc; i++)
+    {
+      if (a.valid.Has(i))
+      {
+        a.values[i] = static_cast<int>((i % 9U) + 2U);
+        b.values[i] = static_cast<int>((i % 9U) + 1U);
+      }
+      else
+      {
+        a.values[i] = 1;
+        b.values[i] = 12;
+      }
+    }
+    Check(a.Dominates(b) && ! b.Dominates(a),
+      "NEON Dominates must compare all valid lanes across >32 worlds while ignoring invalid lanes");
+
+    OutcomeVector c(wc);
+    c.valid = WorldMask(wc, (~sparseBits) & ((1ULL << wc) - 1ULL));
+    for (unsigned i = 0U; i < wc; i++)
+    {
+      if (c.valid.Has(i))
+        c.values[i] = 7;
+    }
+    const OutcomeVector minBC = b.MinWith(c);
+    Check(minBC.valid == WorldMask::All(wc),
+      "NEON MinWith must union disjoint valid masks cleanly");
+    for (unsigned i = 0U; i < wc; i++)
+    {
+      const int expected = (b.valid.Has(i) ? static_cast<int>(b.values[i]) : 7);
+      Check(static_cast<int>(minBC.values[i]) == expected,
+        "NEON MinWith must preserve exact per-world values on non-overlapping lanes");
+    }
+
+    ParetoFront front(5U);
+    for (unsigned k = 0U; k < 5U; k++)
+    {
+      OutcomeVector v(5U);
+      v.valid = WorldMask::All(5U);
+      for (unsigned w = 0U; w < 5U; w++)
+        v.values[w] = (w == k ? 10 : 1);
+      front.Insert(v);
+    }
+    Check(front.vectors.size() == 5U,
+      "ParetoFront SBO must spill cleanly beyond 2 incomparable vectors");
+
+    OutcomeVector boss(5U);
+    boss.valid = WorldMask::All(5U);
+    for (unsigned w = 0U; w < 5U; w++)
+      boss.values[w] = 11;
+    front.Insert(boss);
+    Check(front.vectors.size() == 1U && static_cast<int>(front.vectors[0].values[0]) == 11,
+      "ParetoFront in-place compaction must collapse 5 dominated vectors back to 1 inline vector");
+
+    SetMaxThreads(0);
+    InitZobrist();
+    dealPBN dlPBN;
+    memset(&dlPBN, 0, sizeof(dlPBN));
+    dlPBN.trump = 0;
+    dlPBN.first = 0;
+    strcpy(dlPBN.remainCards,
+      "N:QJ6.K652.J85.T98 873.J97.AT764.Q4 K5.T83.KQ9.A7652 AT942.AQ4.32.KJ3");
+    playTracePBN play;
+    memset(&play, 0, sizeof(play));
+    play.number = 36;
+    strcpy(play.cards,
+      "CTC4CACJH8H4HKH9D5DAD9D2S7S5S2SQD8D4DQD3H3HAH6H7C3C8CQC2S3SKSAS6HQH5HJHT");
+    const vector<PlayHistoryEvent> history =
+      ParsePBNPlayHistory(play, dlPBN.first, dlPBN.trump);
+    const BridgeState state = MakeBridgeStateFromPartialInformation(
+      dlPBN, SEAT_SOUTH, history, 12U);
+
+    SearchExecutionContext ctx;
+    EnableDefaultDecisionPointBridgeSearchControls(ctx);
+    BridgeTranspositionTable tt(1U << 12);
+    BridgeTTStats ttStats;
+    const ParetoFront noTT = SearchBridgeState(state, 2, ctx);
+    const ParetoFront withTT = SearchBridgeStateWithTT(state, 2, ctx, &tt, &ttStats);
+    Check(noTT.ToString() == withTT.ToString(),
+      "FastBridgeState incremental Zobrist TT search must match non-TT search at depth 2");
   }
 
   void TestIterativeDeepeningDepth3()
@@ -5391,7 +5648,9 @@ namespace alpha_mu
     command += ShellQuote(exe) +
       " decision --deal-pbn " +
       ShellQuote("N:QJ6.K652.J85.T98 873.J97.AT764.Q4 K5.T83.KQ9.A7652 AT942.AQ4.32.KJ3") +
-      " --leader N --declarer W --contract 4S --depth 1 --max-worlds 8" +
+      " --leader N --declarer W --contract 4S" +
+      " --play-cards CTC4CACJH8H4HKH9D5DAD9D2S7S5S2SQD8D4DQD3H3HAH6H7C3C8CQC2S3SKSAS6HQH5HJHTCKC9D6C5S4SJS8C6DJ" +
+      " --prefix-cards 40 --depth 1 --max-worlds 8" +
       " > " + ShellQuote(outputPath) + " 2>&1";
     const int status = system(command.c_str());
 
@@ -5585,6 +5844,9 @@ namespace alpha_mu
        {"practical partial-trick depth-2 continuation OK", &TestPracticalPartialTrickContinuationDepth2Stable},
         {"practical multi-world depth-3 continuation OK", &TestPracticalMultiWorldContinuationDepth3Stable},
        {"bridge transposition table OK", &TestBridgeTranspositionTable},
+       {"Phase 0 thread-safety and capacity guards OK", &TestPhase0ThreadSafetyAndCapacityGuards},
+       {"Phase 1 binary deal, leaf cache, and parallel leaf parity OK", &TestPhase1BinaryDealLeafCacheAndParallelParity},
+       {"Phase 2 FastBridgeState, incremental Zobrist, and NEON fronts OK", &TestPhase2FastBridgeStateAndNEONFronts},
        {"bridge DDS endgame oracle OK", &TestBridgeDDSOracleEndgames},
        {"iterative deepening depth-3 OK", &TestIterativeDeepeningDepth3},
          {"malformed PBN loading rejection OK", &TestLoadPBNBoardRecordRejectsMalformedDeal},

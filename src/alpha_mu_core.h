@@ -19,14 +19,18 @@
 #define DDS_TEST_ALPHA_MU_CORE_H
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <iomanip>
 #include <iostream>
 #include <map>
+#include <mutex>
 #include <random>
 #include <set>
 #include <sstream>
@@ -36,6 +40,10 @@
 
 #include "../test/parse.h"
 #include "../include/dll.h"
+
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+  #include <arm_neon.h>
+#endif
 
 #if __cplusplus >= 201703L
   #define ALPHA_MU_NODISCARD [[nodiscard]]
@@ -146,7 +154,12 @@ namespace alpha_mu
       count(countArg),
       bits(bitsArg)
     {
-      if (count < 64)
+      if (count > 64U)
+      {
+        throw runtime_error(
+          "alpha_mu: WorldMask capacity exceeded (> 64 worlds)");
+      }
+      if (count < 64U)
       {
         const unsigned long long mask =
           (count == 0 ? 0ULL : ((1ULL << count) - 1ULL));
@@ -222,20 +235,109 @@ namespace alpha_mu
   };
 
 
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+  inline uint8x16_t ExpandWorldMask16NEON(const std::uint16_t mask16)
+  {
+    static const std::uint8_t kBitPos[16] =
+    {
+      1U, 2U, 4U, 8U, 16U, 32U, 64U, 128U,
+      1U, 2U, 4U, 8U, 16U, 32U, 64U, 128U
+    };
+    const std::uint64_t lo = static_cast<std::uint64_t>(mask16 & 0xFFU);
+    const std::uint64_t hi = static_cast<std::uint64_t>((mask16 >> 8U) & 0xFFU);
+    const uint64x2_t pair = { 0x0101010101010101ULL * lo,
+                              0x0101010101010101ULL * hi };
+    const uint8x16_t bytes = vreinterpretq_u8_u64(pair);
+    return vtstq_u8(bytes, vld1q_u8(kBitPos));
+  }
+#endif
+
+  /**
+   * @brief Inline 64-byte fixed storage for per-world scores (`count <= 64`).
+   */
+  struct FixedOutcomeValues
+  {
+    struct ValueRef
+    {
+      std::int8_t * ptr;
+
+      ValueRef& operator=(const int v)
+      {
+        *ptr = static_cast<std::int8_t>(v);
+        return *this;
+      }
+
+      ValueRef& operator=(const ValueRef& other)
+      {
+        *ptr = *other.ptr;
+        return *this;
+      }
+
+      operator int() const
+      {
+        return static_cast<int>(*ptr);
+      }
+    };
+
+    alignas(16) std::int8_t data[64];
+    std::uint8_t count;
+
+    FixedOutcomeValues() :
+      data{},
+      count(0U)
+    {
+    }
+
+    FixedOutcomeValues(const unsigned worldCount, const int fillVal) :
+      data{},
+      count(static_cast<std::uint8_t>(worldCount))
+    {
+      if (worldCount > 64U)
+        throw runtime_error("alpha_mu: OutcomeVector capacity exceeded (> 64 worlds)");
+      if (fillVal != 0)
+      {
+        for (unsigned i = 0U; i < worldCount; i++)
+          data[i] = static_cast<std::int8_t>(fillVal);
+      }
+    }
+
+    explicit FixedOutcomeValues(const vector<int>& src) :
+      data{},
+      count(static_cast<std::uint8_t>(src.size()))
+    {
+      if (src.size() > 64U)
+        throw runtime_error("alpha_mu: OutcomeVector capacity exceeded (> 64 worlds)");
+      for (size_t i = 0U; i < src.size(); i++)
+        data[i] = static_cast<std::int8_t>(src[i]);
+    }
+
+    size_t size() const { return static_cast<size_t>(count); }
+    bool empty() const { return count == 0U; }
+
+    ValueRef operator[](const size_t idx) { return ValueRef{ &data[idx] }; }
+    int operator[](const size_t idx) const { return static_cast<int>(data[idx]); }
+
+    bool operator==(const FixedOutcomeValues& other) const
+    {
+      return count == other.count &&
+        memcmp(data, other.data, static_cast<size_t>(count)) == 0;
+    }
+  };
+
+
   /**
    * @brief Score vector over the sampled worlds.
-   *
-   * In the original alpha-mu formulation each entry stores the score obtained in
-   * one possible world. The `valid` mask distinguishes worlds that have an exact
-   * value in the vector from worlds that are currently impossible, pruned, or
-   * only present through optimistic completion.
    */
   struct OutcomeVector
   {
     WorldMask valid;
-    vector<int> values;
+    FixedOutcomeValues values;
 
-    OutcomeVector() {}
+    OutcomeVector() :
+      valid(),
+      values()
+    {
+    }
 
     explicit OutcomeVector(const unsigned worldCount) :
       valid(WorldMask::None(worldCount)),
@@ -253,34 +355,57 @@ namespace alpha_mu
 
     /**
      * @brief Return whether this vector weakly dominates another vector.
-     *
-     * Dominance is only defined for vectors over the same valid-world set.
      */
     ALPHA_MU_NODISCARD bool Dominates(const OutcomeVector& other) const
     {
       if (! (valid == other.valid))
         return false;
 
-      for (unsigned i = 0; i < values.size(); i++)
+      std::uint64_t m = valid.bits;
+      if (m == 0ULL)
+        return true;
+
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+      for (unsigned base = 0U; base < valid.count; base += 16U)
       {
-        if (valid.Has(i) && values[i] < other.values[i])
+        const std::uint16_t m16 = static_cast<std::uint16_t>(m & 0xFFFFULL);
+        m >>= 16U;
+        if (m16 == 0U)
+          continue;
+        const int8x16_t va = vld1q_s8(values.data + base);
+        const int8x16_t vb = vld1q_s8(other.values.data + base);
+        const uint8x16_t less = vcltq_s8(va, vb);
+        const uint8x16_t activeLess = vandq_u8(less, ExpandWorldMask16NEON(m16));
+        if (vmaxvq_u8(activeLess) != 0U)
           return false;
       }
       return true;
+#else
+      while (m != 0ULL)
+      {
+        const unsigned i = static_cast<unsigned>(__builtin_ctzll(m));
+        m &= (m - 1ULL);
+        if (values.data[i] < other.values.data[i])
+          return false;
+      }
+      return true;
+#endif
     }
 
     /** @brief Return the mean score over the currently valid worlds. */
     ALPHA_MU_NODISCARD double Mean() const
     {
-      const unsigned n = valid.PopCount();
-      if (n == 0)
+      std::uint64_t m = valid.bits;
+      if (m == 0ULL)
         return 0.0;
 
+      const unsigned n = static_cast<unsigned>(__builtin_popcountll(m));
       int sum = 0;
-      for (unsigned i = 0; i < values.size(); i++)
+      while (m != 0ULL)
       {
-        if (valid.Has(i))
-          sum += values[i];
+        const unsigned i = static_cast<unsigned>(__builtin_ctzll(m));
+        m &= (m - 1ULL);
+        sum += static_cast<int>(values.data[i]);
       }
 
       return static_cast<double>(sum) / static_cast<double>(n);
@@ -288,77 +413,100 @@ namespace alpha_mu
 
     /**
      * @brief Compute the Min-node product/min combination with another vector.
-     *
-     * This is the per-world minimum used by the alpha-mu Min backup rule before
-     * Pareto reduction is applied at the front level.
      */
     ALPHA_MU_NODISCARD OutcomeVector MinWith(const OutcomeVector& other) const
     {
       if (values.size() != other.values.size())
         throw runtime_error("OutcomeVector size mismatch");
 
-      OutcomeVector result(static_cast<unsigned>(values.size()));
+      const unsigned n = static_cast<unsigned>(values.size());
+      OutcomeVector result(n);
       result.valid = valid.Union(other.valid);
 
-      for (unsigned i = 0; i < values.size(); i++)
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+      std::uint64_t mA = valid.bits;
+      std::uint64_t mB = other.valid.bits;
+      for (unsigned base = 0U; base < n; base += 16U)
+      {
+        const std::uint16_t a16 = static_cast<std::uint16_t>(mA & 0xFFFFULL);
+        const std::uint16_t b16 = static_cast<std::uint16_t>(mB & 0xFFFFULL);
+        mA >>= 16U;
+        mB >>= 16U;
+        if ((a16 | b16) == 0U)
+          continue;
+        const int8x16_t va = vld1q_s8(values.data + base);
+        const int8x16_t vb = vld1q_s8(other.values.data + base);
+        const uint8x16_t maskA = ExpandWorldMask16NEON(a16);
+        const uint8x16_t maskB = ExpandWorldMask16NEON(b16);
+        const uint8x16_t both = vandq_u8(maskA, maskB);
+        const int8x16_t minAB = vminq_s8(va, vb);
+        int8x16_t out = vbslq_s8(maskB, vb, vdupq_n_s8(0));
+        out = vbslq_s8(maskA, va, out);
+        out = vbslq_s8(both, minAB, out);
+        vst1q_s8(result.values.data + base, out);
+      }
+#else
+      for (unsigned i = 0U; i < n; i++)
       {
         const bool here = valid.Has(i);
         const bool there = other.valid.Has(i);
 
         if (here && there)
-          result.values[i] = min(values[i], other.values[i]);
+          result.values.data[i] = min(values.data[i], other.values.data[i]);
         else if (here)
-          result.values[i] = values[i];
+          result.values.data[i] = values.data[i];
         else if (there)
-          result.values[i] = other.values[i];
+          result.values.data[i] = other.values.data[i];
       }
+#endif
 
       return result;
     }
 
     /**
      * @brief Zero out worlds that are no longer useful at a Min node.
-     *
-     * This models the optimization-paper idea that some worlds no longer affect
-     * the Min backup once the current front already proves them irrelevant.
      */
     ALPHA_MU_NODISCARD OutcomeVector RestrictToUseful(const WorldMask& useful) const
     {
       OutcomeVector result(*this);
+      const std::uint64_t dropped = valid.bits & ~useful.bits;
       result.valid = valid.Intersection(useful);
-      for (unsigned i = 0; i < values.size(); i++)
+      std::uint64_t m = dropped;
+      while (m != 0ULL)
       {
-        if (valid.Has(i) && ! useful.Has(i))
-          result.values[i] = 0;
+        const unsigned i = static_cast<unsigned>(__builtin_ctzll(m));
+        m &= (m - 1ULL);
+        result.values.data[i] = 0;
       }
       return result;
     }
 
     /**
      * @brief Fill missing worlds with optimistic values for dominance checks.
-     *
-     * This corresponds to the optimization-paper discussion of comparing sparse
-     * fronts by giving impossible or unexpanded worlds optimistic completions.
      */
     ALPHA_MU_NODISCARD OutcomeVector CompleteOptimistically(
       const WorldMask& useful,
       const OutcomeVector& optimistic) const
     {
       OutcomeVector result(*this);
-      for (unsigned i = 0; i < values.size(); i++)
+      const unsigned n = static_cast<unsigned>(values.size());
+      const std::uint64_t fullMask =
+        (n == 0U ? 0ULL : (n >= 64U ? ~0ULL : ((1ULL << n) - 1ULL)));
+      std::uint64_t missing = fullMask & ~result.valid.bits;
+      while (missing != 0ULL)
       {
-        if (result.valid.Has(i))
-          continue;
-
-        if (! useful.Has(i))
+        const unsigned i = static_cast<unsigned>(__builtin_ctzll(missing));
+        missing &= (missing - 1ULL);
+        const std::uint64_t bit = (1ULL << i);
+        if ((useful.bits & bit) == 0ULL)
         {
-          result.valid.bits |= (1ULL << i);
-          result.values[i] = 0;
+          result.valid.bits |= bit;
+          result.values.data[i] = 0;
         }
-        else if (optimistic.valid.Has(i))
+        else if ((optimistic.valid.bits & bit) != 0ULL)
         {
-          result.valid.bits |= (1ULL << i);
-          result.values[i] = optimistic.values[i];
+          result.valid.bits |= bit;
+          result.values.data[i] = optimistic.values.data[i];
         }
       }
 
@@ -386,17 +534,179 @@ namespace alpha_mu
 
 
   /**
+   * @brief Small-buffer sequence of `OutcomeVector`s (`SBO = 2`).
+   */
+  class OutcomeVectorList
+  {
+  public:
+    static constexpr size_t kInlineCap = 2U;
+
+    OutcomeVectorList() :
+      inlineBuf_{},
+      heapBuf_(),
+      size_(0U)
+    {
+    }
+
+    OutcomeVectorList(const OutcomeVectorList& other) :
+      inlineBuf_{},
+      heapBuf_(),
+      size_(other.size_)
+    {
+      if (other.size_ <= kInlineCap)
+      {
+        for (size_t i = 0U; i < other.size_; i++)
+          inlineBuf_[i] = other.inlineBuf_[i];
+      }
+      else
+      {
+        heapBuf_ = other.heapBuf_;
+      }
+    }
+
+    OutcomeVectorList(OutcomeVectorList&& other) noexcept :
+      inlineBuf_{},
+      heapBuf_(std::move(other.heapBuf_)),
+      size_(other.size_)
+    {
+      if (size_ <= kInlineCap)
+      {
+        for (size_t i = 0U; i < size_; i++)
+          inlineBuf_[i] = other.inlineBuf_[i];
+      }
+      other.size_ = 0U;
+    }
+
+    OutcomeVectorList& operator=(const OutcomeVectorList& other)
+    {
+      if (this == &other)
+        return *this;
+      size_ = other.size_;
+      if (size_ <= kInlineCap)
+      {
+        heapBuf_.clear();
+        for (size_t i = 0U; i < size_; i++)
+          inlineBuf_[i] = other.inlineBuf_[i];
+      }
+      else
+      {
+        heapBuf_ = other.heapBuf_;
+      }
+      return *this;
+    }
+
+    OutcomeVectorList& operator=(OutcomeVectorList&& other) noexcept
+    {
+      if (this == &other)
+        return *this;
+      size_ = other.size_;
+      if (size_ <= kInlineCap)
+      {
+        heapBuf_.clear();
+        for (size_t i = 0U; i < size_; i++)
+          inlineBuf_[i] = other.inlineBuf_[i];
+      }
+      else
+      {
+        heapBuf_ = std::move(other.heapBuf_);
+      }
+      other.size_ = 0U;
+      return *this;
+    }
+
+    size_t size() const { return size_; }
+    bool empty() const { return size_ == 0U; }
+
+    OutcomeVector * data()
+    {
+      return (size_ <= kInlineCap ? inlineBuf_ : heapBuf_.data());
+    }
+
+    const OutcomeVector * data() const
+    {
+      return (size_ <= kInlineCap ? inlineBuf_ : heapBuf_.data());
+    }
+
+    OutcomeVector * begin() { return data(); }
+    OutcomeVector * end() { return data() + size_; }
+    const OutcomeVector * begin() const { return data(); }
+    const OutcomeVector * end() const { return data() + size_; }
+
+    OutcomeVector& operator[](const size_t idx) { return data()[idx]; }
+    const OutcomeVector& operator[](const size_t idx) const { return data()[idx]; }
+
+    void clear()
+    {
+      size_ = 0U;
+      heapBuf_.clear();
+    }
+
+    void reserve(const size_t cap)
+    {
+      if (cap > kInlineCap && size_ > kInlineCap)
+        heapBuf_.reserve(cap);
+    }
+
+    void resize(const size_t newSize)
+    {
+      if (newSize == size_)
+        return;
+      if (size_ <= kInlineCap && newSize <= kInlineCap)
+      {
+        size_ = newSize;
+        return;
+      }
+      if (size_ <= kInlineCap && newSize > kInlineCap)
+      {
+        heapBuf_.resize(newSize);
+        for (size_t i = 0U; i < size_; i++)
+          heapBuf_[i] = inlineBuf_[i];
+        size_ = newSize;
+        return;
+      }
+      if (size_ > kInlineCap && newSize <= kInlineCap)
+      {
+        for (size_t i = 0U; i < newSize; i++)
+          inlineBuf_[i] = heapBuf_[i];
+        heapBuf_.clear();
+        size_ = newSize;
+        return;
+      }
+      heapBuf_.resize(newSize);
+      size_ = newSize;
+    }
+
+    void push_back(const OutcomeVector& v)
+    {
+      if (size_ < kInlineCap)
+      {
+        inlineBuf_[size_++] = v;
+        return;
+      }
+      if (size_ == kInlineCap)
+      {
+        heapBuf_.reserve(4U);
+        heapBuf_.push_back(inlineBuf_[0]);
+        heapBuf_.push_back(inlineBuf_[1]);
+      }
+      heapBuf_.push_back(v);
+      size_++;
+    }
+
+  private:
+    OutcomeVector inlineBuf_[kInlineCap];
+    vector<OutcomeVector> heapBuf_;
+    size_t size_;
+  };
+
+
+  /**
    * @brief Non-dominated set of outcome vectors.
-   *
-   * Pareto-front maintenance is the central data structure in alpha-mu. Max
-   * nodes union child fronts and then drop dominated vectors; Min nodes form the
-   * product of child fronts under per-world minimum and then again reduce by
-   * dominance.
    */
   struct ParetoFront
   {
     unsigned worldCount;
-    vector<OutcomeVector> vectors;
+    OutcomeVectorList vectors;
 
     explicit ParetoFront(const unsigned worldCountArg = 0) :
       worldCount(worldCountArg),
@@ -408,28 +718,36 @@ namespace alpha_mu
     void Insert(const OutcomeVector& candidate)
     {
       NoteFrontInsertAttempt();
-      for (const auto& existing : vectors)
+      const size_t n = vectors.size();
+      const OutcomeVector * const ptr = vectors.data();
+      for (size_t i = 0U; i < n; i++)
       {
-        if (existing.Dominates(candidate))
+        if (ptr[i].Dominates(candidate))
         {
           NoteFrontInsertRejectedByDominance();
           return;
         }
       }
 
-      vector<OutcomeVector> kept;
-      kept.reserve(vectors.size() + 1U);
-      unsigned removed = 0;
-      for (const auto& existing : vectors)
+      size_t writeIdx = 0U;
+      unsigned removed = 0U;
+      OutcomeVector * const mutPtr = vectors.data();
+      for (size_t readIdx = 0U; readIdx < n; readIdx++)
       {
-        if (! candidate.Dominates(existing))
-          kept.push_back(existing);
+        if (! candidate.Dominates(mutPtr[readIdx]))
+        {
+          if (writeIdx != readIdx)
+            mutPtr[writeIdx] = mutPtr[readIdx];
+          writeIdx++;
+        }
         else
+        {
           removed++;
+        }
       }
 
-      kept.push_back(candidate);
-      vectors.swap(kept);
+      vectors.resize(writeIdx);
+      vectors.push_back(candidate);
       NoteFrontInsertAccepted(removed);
     }
 
@@ -1308,7 +1626,7 @@ namespace alpha_mu
    * independently.
    *
    * Contract summary:
-   * - `knownCardConstraints`, `biddingConstraints`, and
+   * - `knownCardConstraints`, `biddingConstraints` and
    *   `followSuitConstraints` are hard filters,
    * - `plausibilityHints` are reporting-only ranking inputs,
    * - `playHistory` contains the completed-trick prefix to replay as a hard
@@ -1708,8 +2026,6 @@ namespace alpha_mu
     }
   };
 
-
-
   /**
    * @brief Stage-1 scaffolding for optimization-paper bridge-search controls.
    *
@@ -1741,6 +2057,7 @@ namespace alpha_mu
     }
   };
 
+  class BridgeDDSLeafCache;
 
   /** @brief Explicit execution context carried through bridge search and DDS leaf calls. */
   struct SearchExecutionContext
@@ -1750,7 +2067,9 @@ namespace alpha_mu
     AlphaMuWorkerBackend workerBackend;
     int boardWorkers;
     int rootWorkers;
+    int leafWorkers;
     BenchmarkBoardProgressContext * benchmarkProgress;
+    BridgeDDSLeafCache * ddsLeafCache;
     BridgeSearchControlContext bridgeSearch;
 
     SearchExecutionContext() :
@@ -1759,7 +2078,9 @@ namespace alpha_mu
       workerBackend(ALPHA_MU_WORKER_BACKEND_STL),
       boardWorkers(1),
       rootWorkers(1),
+      leafWorkers(1),
       benchmarkProgress(nullptr),
+      ddsLeafCache(nullptr),
       bridgeSearch()
     {
     }
@@ -1808,6 +2129,8 @@ namespace alpha_mu
   AlphaMuWorkerBackend ParseAlphaMuWorkerBackendName(const string& text);
   /** @brief Construct an explicit search execution context. */
   SearchExecutionContext MakeSearchExecutionContext( const int ddsThreadId, BenchmarkBoardProgressContext * benchmarkProgress, const AlphaMuParallelMode parallelMode = ALPHA_MU_PARALLEL_SERIAL, const AlphaMuWorkerBackend workerBackend = ALPHA_MU_WORKER_BACKEND_STL, const int boardWorkers = 1, const int rootWorkers = 1);
+  /** @brief Detect the safe performance-core worker count available for multi-world DDS leaf evaluation. */
+  unsigned DetectAlphaMuLeafWorkerCount(const int baseThreadId = 0);
   /** @brief Enable the Stage 1 bridge-search controls used by the default decision/root-report path. */
   void EnableDefaultDecisionPointBridgeSearchControls(SearchExecutionContext& context);
   /** @brief Clamp benchmark execution options into a future-proof serial-safe baseline. */
@@ -1955,6 +2278,12 @@ namespace alpha_mu
   HistoryDerivedConstructionResult ConstructCandidateWorldsFromHistory( const HistoryDerivedWorldSpec& spec, const BridgeInformationState& information);
   /** @brief Explain each constructor-local pruning stage used during world building. */
   HistoryDerivedConstructionExplanation ExplainHistoryDerivedConstruction( const HistoryDerivedWorldSpec& spec, const BridgeInformationState& information);
+  /** @brief Fast bitboard computation of constructor stage statistics without materializing string explanations. */
+  HistoryDerivedConstructionStats ComputeHistoryDerivedConstructionStats( const HistoryDerivedWorldSpec& spec, const BridgeInformationState& information);
+  /** @brief Zero-allocation lexicographic comparison matching SerializePBNWorld(left) < SerializePBNWorld(right). */
+  bool ParsedWorldLess(const ParsedWorld& left, const ParsedWorld& right);
+  /** @brief Zero-allocation exact equality comparison on ParsedWorld suits. */
+  bool ParsedWorldEqual(const ParsedWorld& left, const ParsedWorld& right);
 
   /**
    * @brief Convert a PBN play-card suit character to a suit index.
@@ -2101,8 +2430,11 @@ namespace alpha_mu
     }
   };
 
+  /** @brief Convert a bridge continuation state directly into the binary DDS `deal` leaf format. */
+  deal MakeDDSDeal( const BridgeState& state, const ParsedWorld& world);
   /** @brief Convert a bridge continuation state into the DDS `dealPBN` leaf format. */
   dealPBN MakeDDSDealPBN( const BridgeState& state, const ParsedWorld& world);
+
   /** @brief Count the number of unresolved tricks remaining in one world. */
   int RemainingTricksInWorld( const BridgeState& state, const ParsedWorld& world);
   bool BridgeMoveLess( const BridgeMove& left, const BridgeMove& right);
@@ -2123,6 +2455,7 @@ namespace alpha_mu
   ParetoFront MakeZeroFront(const unsigned worldCount);
   int BestScore(const futureTricks& fut);
   void CheckDDS(const int ret, const string& tag);
+  void MaybeReportBenchmarkBoardProgressCounts( const unsigned activeWorlds, const unsigned currentTrickSize, const int playerToMove, const int tricksRemaining, const SearchExecutionContext& context);
   void MaybeReportBenchmarkBoardProgress( const BridgeState& state, const int tricksRemaining, const SearchExecutionContext& context);
   /** @brief Terminal bridge front when no further DDS solve is required. */
   ParetoFront MakeBridgeTerminalFront(const BridgeState& state);
@@ -2194,6 +2527,7 @@ namespace alpha_mu
    * downselection.
    */
   DecisionWorldPipelineResult BuildDecisionWorldPipeline( const vector<ParsedWorld>& candidateWorlds, const BridgeInformationState& information);
+  DecisionWorldPipelineResult BuildDecisionWorldPipeline( vector<ParsedWorld>&& candidateWorlds, const BridgeInformationState& information);
   /** @brief Sum the weights of all matching plausibility hints for one world. */
   int EvaluateWorldPlausibility( const ParsedWorld& world, const BridgeInformationState& information, vector<string>* satisfiedLabels, vector<string>* unsatisfiedLabels);
   /** @brief Rank accepted worlds by descending plausibility score, then canonically. */
@@ -2561,13 +2895,34 @@ namespace alpha_mu
   void InitZobrist();
   unsigned long long HashBridgeState(const BridgeState& state);
 
+  /** @brief Bound classification for entries stored in `BridgeTranspositionTable`. */
+  enum TTBoundType : std::uint8_t
+  {
+    TT_BOUND_EXACT = 0,
+    TT_BOUND_LOWER = 1,
+    TT_BOUND_UPPER = 2
+  };
+
+  /** @brief Sentinel TT depth indicating a true end-of-deal / single-world exact front valid at all search depths. */
+  static const std::uint8_t kTTExactTerminalDepth = 255U;
+
   struct BridgeTTEntry
   {
     unsigned long long hash;
     unsigned long long worldMaskBits;
-    ParetoFront front;
+    std::uint32_t frontIndex;
+    std::uint8_t depth;
+    TTBoundType boundType;
     bool occupied;
-    BridgeTTEntry() : hash(0), worldMaskBits(0), front(0), occupied(false) {}
+    BridgeTTEntry() :
+      hash(0),
+      worldMaskBits(0),
+      frontIndex(0U),
+      depth(0),
+      boundType(TT_BOUND_EXACT),
+      occupied(false)
+    {
+    }
   };
 
   class BridgeTranspositionTable
@@ -2575,13 +2930,25 @@ namespace alpha_mu
   public:
     explicit BridgeTranspositionTable(unsigned capacityHint = 1U << 20);
     void Clear();
-    const ParetoFront * Probe(unsigned long long hash, unsigned long long worldMaskBits) const;
-    unsigned CountProbeCollisions(unsigned long long hash, unsigned long long worldMaskBits) const;
-    void Store(unsigned long long hash, unsigned long long worldMaskBits, const ParetoFront& front);
+    const ParetoFront * Probe(
+      unsigned long long hash,
+      unsigned long long worldMaskBits,
+      std::uint8_t depth = 0U,
+      TTBoundType requiredBound = TT_BOUND_EXACT) const;
+    unsigned CountProbeCollisions(
+      unsigned long long hash,
+      unsigned long long worldMaskBits) const;
+    void Store(
+      unsigned long long hash,
+      unsigned long long worldMaskBits,
+      const ParetoFront& front,
+      std::uint8_t depth = 0U,
+      TTBoundType boundType = TT_BOUND_EXACT);
     unsigned Size() const { return stored; }
     unsigned Capacity() const { return capacity; }
   private:
     vector<BridgeTTEntry> table;
+    vector<ParetoFront> arena;
     unsigned capacity;
     unsigned mask;
     unsigned stored;
@@ -2594,6 +2961,104 @@ namespace alpha_mu
     unsigned long long stores;
     unsigned long long collisions;
     BridgeTTStats() : probes(0), hits(0), stores(0), collisions(0) {}
+  };
+
+  struct DDSDealCacheKey
+  {
+    std::uint64_t cards[4];
+    std::uint64_t meta;
+
+    DDSDealCacheKey() :
+      cards{0ULL, 0ULL, 0ULL, 0ULL},
+      meta(0ULL)
+    {
+    }
+
+    bool operator==(const DDSDealCacheKey& other) const
+    {
+      return meta == other.meta &&
+        cards[0] == other.cards[0] &&
+        cards[1] == other.cards[1] &&
+        cards[2] == other.cards[2] &&
+        cards[3] == other.cards[3];
+    }
+  };
+
+  DDSDealCacheKey MakeDDSDealCacheKey(const deal& dl);
+  std::uint64_t HashDDSDealCacheKey(const DDSDealCacheKey& key);
+
+  class BridgeDDSLeafCache
+  {
+  public:
+    explicit BridgeDDSLeafCache(unsigned bucketCountHint = 1U << 16);
+    BridgeDDSLeafCache(const BridgeDDSLeafCache&) = delete;
+    BridgeDDSLeafCache& operator=(const BridgeDDSLeafCache&) = delete;
+
+    void Clear();
+    bool Lookup(
+      const DDSDealCacheKey& key,
+      std::uint64_t hash,
+      int& bestScore);
+    void Store(
+      const DDSDealCacheKey& key,
+      std::uint64_t hash,
+      int bestScore);
+
+    unsigned long long Hits() const
+    {
+      return hits.load(std::memory_order_relaxed);
+    }
+
+    unsigned long long Misses() const
+    {
+      return misses.load(std::memory_order_relaxed);
+    }
+
+    unsigned BucketCount() const
+    {
+      return bucketCount;
+    }
+
+  private:
+    struct Slot
+    {
+      DDSDealCacheKey key;
+      std::int8_t bestScore;
+      std::uint8_t occupied;
+
+      Slot() :
+        key(),
+        bestScore(0),
+        occupied(0U)
+      {
+      }
+    };
+
+    struct Bucket
+    {
+      Slot ways[2];
+      std::uint8_t nextReplace;
+
+      Bucket() :
+        ways(),
+        nextReplace(0U)
+      {
+      }
+    };
+
+    struct alignas(64) StripeMutex
+    {
+      std::mutex mtx;
+    };
+
+    static constexpr unsigned kStripeCount = 256U;
+
+    vector<Bucket> buckets;
+    std::array<StripeMutex, kStripeCount> stripes;
+    unsigned bucketCount;
+    unsigned bucketMask;
+    std::atomic<unsigned long long> hits;
+    std::atomic<unsigned long long> misses;
   };
 
   ParetoFront SearchBridgeStateWithTT(

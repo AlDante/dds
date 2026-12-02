@@ -37,7 +37,6 @@ struct playparamType
   int noOfBoards;
   playTracesBin * plp;
   solvedPlays * solvedp;
-  int error;
 };
 
 paramType playparam;
@@ -301,19 +300,26 @@ void PlaySingleCommon(
   const int thrId,
   const int bno)
 {
-  solvedPlay solved;
+  try
+  {
+    solvedPlay solved;
 
-  int res = AnalysePlayBin(
-    playparam.bop->deals[bno],
-    traceparam.plp->plays[bno],
-    &solved,
-    thrId);
+    int res = AnalysePlayBin(
+      playparam.bop->deals[bno],
+      traceparam.plp->plays[bno],
+      &solved,
+      thrId);
 
-  // If there are multiple errors, this will catch one of them.
-  if (res == 1)
-    traceparam.solvedp->solved[bno] = solved;
-  else
-    RecordRunError(playparam, bno, res);
+    // If there are multiple errors, this will catch one of them.
+    if (res == 1)
+      traceparam.solvedp->solved[bno] = solved;
+    else
+      RecordRunError(playparam, bno, res);
+  }
+  catch (const std::exception&)
+  {
+    RecordRunError(playparam, bno, RETURN_UNKNOWN_FAULT);
+  }
 }
 
 

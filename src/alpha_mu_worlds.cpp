@@ -640,6 +640,190 @@ namespace alpha_mu
     return explanation;
   }
 
+  namespace
+  {
+    void CountHistoryDerivedWorldsRec(
+      const vector<int>& hiddenSeats,
+      const vector<HiddenCardCandidate>& hiddenCards,
+      const int targetCounts[4],
+      int assignedCounts[4],
+      const unsigned index,
+      unsigned& count,
+      const unsigned worldCap)
+    {
+      if (worldCap > 0U && count >= worldCap)
+        return;
+
+      if (index == hiddenCards.size())
+      {
+        for (unsigned i = 0U; i < hiddenSeats.size(); i++)
+        {
+          if (assignedCounts[hiddenSeats[i]] != targetCounts[hiddenSeats[i]])
+            return;
+        }
+        count++;
+        return;
+      }
+
+      const HiddenCardCandidate& candidate = hiddenCards[index];
+      for (unsigned i = 0U; i < hiddenSeats.size(); i++)
+      {
+        const int seat = hiddenSeats[i];
+        if (! CanAssignHiddenCard(candidate, seat, targetCounts, assignedCounts))
+          continue;
+
+        assignedCounts[seat]++;
+        CountHistoryDerivedWorldsRec(hiddenSeats, hiddenCards, targetCounts,
+          assignedCounts, index + 1U, count, worldCap);
+        assignedCounts[seat]--;
+        if (worldCap > 0U && count >= worldCap)
+          return;
+      }
+    }
+
+    void CountHistoryDerivedConstraintStagesRec(
+      const vector<int>& hiddenSeats,
+      const vector<HiddenCardCandidate>& hiddenCards,
+      const vector<WorldConstraint>& constraints,
+      const int targetCounts[4],
+      int assignedCounts[4],
+      ParsedWorld& current,
+      const unsigned index,
+      const unsigned worldCap,
+      unsigned& cardLocationCount,
+      unsigned& lengthAccepted,
+      unsigned& hcpAccepted,
+      unsigned& balancedAccepted,
+      unsigned& finalAccepted)
+    {
+      if (worldCap > 0U && cardLocationCount >= worldCap)
+        return;
+
+      if (index == hiddenCards.size())
+      {
+        for (unsigned i = 0U; i < hiddenSeats.size(); i++)
+        {
+          if (assignedCounts[hiddenSeats[i]] != targetCounts[hiddenSeats[i]])
+            return;
+        }
+        cardLocationCount++;
+        if (! WorldMatchesConstructorLengthConstraints(current, hiddenSeats,
+              constraints))
+        {
+          return;
+        }
+        lengthAccepted++;
+        if (! WorldMatchesConstructorHCPConstraints(current, hiddenSeats,
+              constraints))
+        {
+          return;
+        }
+        hcpAccepted++;
+        if (! WorldMatchesConstructorBalancedConstraints(current, hiddenSeats,
+              constraints))
+        {
+          return;
+        }
+        balancedAccepted++;
+        finalAccepted++;
+        return;
+      }
+
+      const HiddenCardCandidate& candidate = hiddenCards[index];
+      for (unsigned i = 0U; i < hiddenSeats.size(); i++)
+      {
+        const int seat = hiddenSeats[i];
+        if (! CanAssignHiddenCard(candidate, seat, targetCounts, assignedCounts))
+          continue;
+
+        current.suits[seat][candidate.card.suit].push_back(candidate.card.rank);
+        assignedCounts[seat]++;
+        CountHistoryDerivedConstraintStagesRec(hiddenSeats, hiddenCards,
+          constraints, targetCounts, assignedCounts, current, index + 1U,
+          worldCap, cardLocationCount, lengthAccepted, hcpAccepted,
+          balancedAccepted, finalAccepted);
+        assignedCounts[seat]--;
+        current.suits[seat][candidate.card.suit].pop_back();
+        if (worldCap > 0U && cardLocationCount >= worldCap)
+          return;
+      }
+    }
+  }
+
+  HistoryDerivedConstructionStats ComputeHistoryDerivedConstructionStats(
+    const HistoryDerivedWorldSpec& spec,
+    const BridgeInformationState& information)
+  {
+    HistoryDerivedConstructionStats stats;
+    HistoryDerivedConstructionResult prepared;
+    vector<WorldConstraint> constructorConstraints;
+    int targetCounts[4];
+    int finalSeatCounts[4];
+    PrepareHistoryDerivedConstruction(spec, information, prepared,
+      constructorConstraints, targetCounts, finalSeatCounts);
+
+    SortHiddenCardCandidates(prepared.hiddenCards);
+    const unsigned explanationCap = 10000U;
+    int assignedCounts[4];
+    memset(assignedCounts, 0, sizeof(assignedCounts));
+    CountHistoryDerivedWorldsRec(spec.hiddenSeats, prepared.hiddenCards,
+      targetCounts, assignedCounts, 0U, stats.rawAssignmentCount,
+      explanationCap);
+
+    vector<HiddenCardCandidate> ownershipHiddenCards = prepared.hiddenCards;
+    ApplyConstructionPlayedCardOwnership(spec.hiddenSeats, information,
+      ownershipHiddenCards);
+    SortHiddenCardCandidates(ownershipHiddenCards);
+    memset(assignedCounts, 0, sizeof(assignedCounts));
+    CountHistoryDerivedWorldsRec(spec.hiddenSeats, ownershipHiddenCards,
+      targetCounts, assignedCounts, 0U, stats.afterOwnershipCount,
+      explanationCap);
+
+    vector<HiddenCardCandidate> cardLocationHiddenCards = ownershipHiddenCards;
+    ApplyConstructionCardLocationConstraints(spec.hiddenSeats,
+      constructorConstraints, cardLocationHiddenCards);
+    SortHiddenCardCandidates(cardLocationHiddenCards);
+
+    bool hasPostCardLocationConstructorConstraints = false;
+    for (unsigned i = 0U; i < constructorConstraints.size(); i++)
+    {
+      const WorldConstraint& c = constructorConstraints[i];
+      if (! ConstructorConstraintTouchesHiddenSeats(spec.hiddenSeats, c))
+        continue;
+      if (c.kind != CONSTRAINT_HAS_CARD &&
+          c.kind != CONSTRAINT_NOT_HAS_CARD)
+      {
+        hasPostCardLocationConstructorConstraints = true;
+        break;
+      }
+    }
+
+    memset(assignedCounts, 0, sizeof(assignedCounts));
+    if (! hasPostCardLocationConstructorConstraints)
+    {
+      CountHistoryDerivedWorldsRec(spec.hiddenSeats, cardLocationHiddenCards,
+        targetCounts, assignedCounts, 0U, stats.afterCardLocationCount,
+        explanationCap);
+      stats.afterConstructorLengthCount = stats.afterCardLocationCount;
+      stats.afterConstructorHCPCount = stats.afterCardLocationCount;
+      stats.afterConstructorBalancedCount = stats.afterCardLocationCount;
+      stats.afterConstructorConstraintCount = stats.afterCardLocationCount;
+      stats.finalWorldCount = stats.afterCardLocationCount;
+    }
+    else
+    {
+      ParsedWorld current(prepared.visibleSeedWorld);
+      CountHistoryDerivedConstraintStagesRec(spec.hiddenSeats,
+        cardLocationHiddenCards, constructorConstraints, targetCounts,
+        assignedCounts, current, 0U, explanationCap,
+        stats.afterCardLocationCount, stats.afterConstructorLengthCount,
+        stats.afterConstructorHCPCount, stats.afterConstructorBalancedCount,
+        stats.afterConstructorConstraintCount);
+      stats.finalWorldCount = stats.afterConstructorConstraintCount;
+    }
+    return stats;
+  }
+
   bool WorldMatchesConstraint(
     const ParsedWorld& world,
     const WorldConstraint& constraint)
@@ -792,24 +976,40 @@ namespace alpha_mu
     const WorldMask& candidates,
     unsigned& duplicatesRemoved)
   {
-    map<string, unsigned> firstSeen;
     WorldMask deduped = WorldMask::None(candidates.count);
     duplicatesRemoved = 0;
 
+    vector<unsigned> active;
     for (unsigned i = 0; i < worlds.size(); i++)
     {
-      if (! candidates.Has(i))
-        continue;
+      if (candidates.Has(i))
+        active.push_back(i);
+    }
+    if (active.empty())
+      return deduped;
 
-      const string key = SerializePBNWorld(worlds[i]);
-      if (firstSeen.find(key) != firstSeen.end())
+    sort(active.begin(), active.end(),
+      [&](const unsigned left, const unsigned right)
+      {
+        if (! ParsedWorldEqual(worlds[left], worlds[right]))
+          return ParsedWorldLess(worlds[left], worlds[right]);
+        return left < right;
+      });
+
+    deduped.bits |= (1ULL << active[0]);
+    unsigned canonical = active[0];
+    for (size_t k = 1U; k < active.size(); k++)
+    {
+      const unsigned idx = active[k];
+      if (ParsedWorldEqual(worlds[canonical], worlds[idx]))
       {
         duplicatesRemoved++;
-        continue;
       }
-
-      firstSeen[key] = i;
-      deduped.bits |= (1ULL << i);
+      else
+      {
+        canonical = idx;
+        deduped.bits |= (1ULL << idx);
+      }
     }
 
     return deduped;
@@ -839,10 +1039,8 @@ namespace alpha_mu
     sort(active.begin(), active.end(),
       [&](const unsigned left, const unsigned right)
       {
-        const string leftKey = SerializePBNWorld(worlds[left]);
-        const string rightKey = SerializePBNWorld(worlds[right]);
-        if (leftKey != rightKey)
-          return leftKey < rightKey;
+        if (! ParsedWorldEqual(worlds[left], worlds[right]))
+          return ParsedWorldLess(worlds[left], worlds[right]);
         return left < right;
       });
 
@@ -892,7 +1090,7 @@ namespace alpha_mu
       vector<char> currentTrick;
       vector<char> deduplication;
       vector<char> finalSelection;
-      map<string, unsigned> firstSeen;
+      vector<unsigned> canonicalDuplicateOf;
       vector<WorldConstraint> appliedFollowSuitConstraints;
     };
 
@@ -934,10 +1132,8 @@ namespace alpha_mu
           if (leftScore != rightScore)
             return leftScore > rightScore;
 
-          const string leftKey = SerializePBNWorld(worlds[left]);
-          const string rightKey = SerializePBNWorld(worlds[right]);
-          if (leftKey != rightKey)
-            return leftKey < rightKey;
+          if (! ParsedWorldEqual(worlds[left], worlds[right]))
+            return ParsedWorldLess(worlds[left], worlds[right]);
           return left < right;
         });
       return ranked;
@@ -971,6 +1167,7 @@ namespace alpha_mu
       pipeline.currentTrick.assign(worldCount, 0);
       pipeline.deduplication.assign(worldCount, 0);
       pipeline.finalSelection.assign(worldCount, 0);
+      pipeline.canonicalDuplicateOf.assign(worldCount, 0U);
       pipeline.appliedFollowSuitConstraints =
         CollectFollowSuitConstraints(information);
 
@@ -1035,23 +1232,55 @@ namespace alpha_mu
       if (stats != NULL)
         stats->afterCurrentTrickCount = CountAccepted(pipeline.currentTrick);
 
+      bool alreadyCanonicalOrder = true;
       if (information.deduplicateEquivalentWorlds)
       {
-        for (unsigned i = 0; i < worldCount; i++)
+        vector<unsigned> trickSurvivors = AcceptedIndices(pipeline.currentTrick);
+        for (size_t k = 1U; k < trickSurvivors.size(); k++)
         {
-          if (! pipeline.currentTrick[i])
-            continue;
+          if (ParsedWorldLess(worlds[trickSurvivors[k]],
+                worlds[trickSurvivors[k - 1U]]))
+          {
+            alreadyCanonicalOrder = false;
+            break;
+          }
+        }
 
-          const string key = SerializePBNWorld(worlds[i]);
-          if (pipeline.firstSeen.find(key) != pipeline.firstSeen.end())
-            continue;
+        if (! alreadyCanonicalOrder)
+        {
+          sort(trickSurvivors.begin(), trickSurvivors.end(),
+            [&](const unsigned left, const unsigned right)
+            {
+              if (! ParsedWorldEqual(worlds[left], worlds[right]))
+                return ParsedWorldLess(worlds[left], worlds[right]);
+              return left < right;
+            });
+        }
 
-          pipeline.firstSeen[key] = i;
-          pipeline.deduplication[i] = 1;
+        if (! trickSurvivors.empty())
+        {
+          unsigned canonical = trickSurvivors[0];
+          pipeline.deduplication[canonical] = 1;
+          pipeline.canonicalDuplicateOf[canonical] = canonical;
+          for (size_t k = 1U; k < trickSurvivors.size(); k++)
+          {
+            const unsigned idx = trickSurvivors[k];
+            if (ParsedWorldEqual(worlds[canonical], worlds[idx]))
+            {
+              pipeline.canonicalDuplicateOf[idx] = canonical;
+            }
+            else
+            {
+              canonical = idx;
+              pipeline.deduplication[idx] = 1;
+              pipeline.canonicalDuplicateOf[idx] = idx;
+            }
+          }
         }
       }
       else
       {
+        alreadyCanonicalOrder = false;
         for (unsigned i = 0; i < worldCount; i++)
           pipeline.deduplication[i] = pipeline.currentTrick[i];
       }
@@ -1067,17 +1296,19 @@ namespace alpha_mu
         (information.sampleLimit == 0 ? 64U : min(64U, information.sampleLimit));
       if (selected.size() > effectiveSampleLimit)
       {
-        sort(selected.begin(), selected.end(),
-          [&](const unsigned left, const unsigned right)
-          {
-            const string leftKey = SerializePBNWorld(worlds[left]);
-            const string rightKey = SerializePBNWorld(worlds[right]);
-            if (leftKey != rightKey)
-              return leftKey < rightKey;
-            return left < right;
-          });
+        if (! alreadyCanonicalOrder)
+        {
+          sort(selected.begin(), selected.end(),
+            [&](const unsigned left, const unsigned right)
+            {
+              if (! ParsedWorldEqual(worlds[left], worlds[right]))
+                return ParsedWorldLess(worlds[left], worlds[right]);
+              return left < right;
+            });
+        }
 
         vector<unsigned> sampled;
+        sampled.reserve(effectiveSampleLimit);
         const unsigned offset = information.samplingSeed %
           static_cast<unsigned>(selected.size());
         for (unsigned i = 0; i < effectiveSampleLimit; i++)
@@ -1155,16 +1386,32 @@ namespace alpha_mu
       RankWorldIndicesByPlausibility(candidateWorlds,
         result.activeWorldIndices, information);
 
+    int maxPlausibilityScore = 0;
+    for (unsigned h = 0; h < information.plausibilityHints.size(); h++)
+      maxPlausibilityScore += information.plausibilityHints[h].weight;
+
+    const string followSuitPassReason =
+      (result.explanation.appliedFollowSuitConstraints.empty() ?
+        "no explicit follow-suit implications" :
+        "passed explicit follow-suit implications");
+    const string samplingSkipReason =
+      string("deterministic sampling seed ") +
+      to_string(information.samplingSeed) +
+      " skipped this world after canonical ordering";
+
+    result.explanation.worlds.reserve(candidateWorlds.size());
     for (unsigned i = 0; i < candidateWorlds.size(); i++)
     {
       WorldExplanation world;
       world.worldIndex = i;
       world.serializedWorld = SerializePBNWorld(candidateWorlds[i]);
-      for (unsigned h = 0; h < information.plausibilityHints.size(); h++)
-        world.plausibilityMaxScore += information.plausibilityHints[h].weight;
-      world.plausibilityScore = EvaluateWorldPlausibility(candidateWorlds[i],
-        information, &world.satisfiedPlausibilityHints,
-        &world.unsatisfiedPlausibilityHints);
+      world.plausibilityMaxScore = maxPlausibilityScore;
+      if (! information.plausibilityHints.empty())
+      {
+        world.plausibilityScore = EvaluateWorldPlausibility(candidateWorlds[i],
+          information, &world.satisfiedPlausibilityHints,
+          &world.unsatisfiedPlausibilityHints);
+      }
 
       if (! pipeline.knownCards[i])
       {
@@ -1172,7 +1419,7 @@ namespace alpha_mu
         AddWorldExplanationStep(world, "known_cards", false,
           FirstConstraintFailureReason(candidateWorlds[i],
             information.knownCardConstraints));
-        result.explanation.worlds.push_back(world);
+        result.explanation.worlds.push_back(std::move(world));
         continue;
       }
       AddWorldExplanationStep(world, "known_cards", true,
@@ -1184,7 +1431,7 @@ namespace alpha_mu
         AddWorldExplanationStep(world, "bidding", false,
           FirstConstraintFailureReason(candidateWorlds[i],
             information.biddingConstraints));
-        result.explanation.worlds.push_back(world);
+        result.explanation.worlds.push_back(std::move(world));
         continue;
       }
       AddWorldExplanationStep(world, "bidding", true,
@@ -1196,13 +1443,10 @@ namespace alpha_mu
         AddWorldExplanationStep(world, "follow_suit", false,
           FirstConstraintFailureReason(candidateWorlds[i],
             result.explanation.appliedFollowSuitConstraints));
-        result.explanation.worlds.push_back(world);
+        result.explanation.worlds.push_back(std::move(world));
         continue;
       }
-      AddWorldExplanationStep(world, "follow_suit", true,
-        (result.explanation.appliedFollowSuitConstraints.empty() ?
-          "no explicit follow-suit implications" :
-          "passed explicit follow-suit implications"));
+      AddWorldExplanationStep(world, "follow_suit", true, followSuitPassReason);
 
       if (! pipeline.playHistory[i])
       {
@@ -1210,7 +1454,7 @@ namespace alpha_mu
         AddWorldExplanationStep(world, "play_history", false,
           CheckWorldReplayHistory(candidateWorlds[i], information.playHistory,
             "play-history").reason);
-        result.explanation.worlds.push_back(world);
+        result.explanation.worlds.push_back(std::move(world));
         continue;
       }
       AddWorldExplanationStep(world, "play_history", true,
@@ -1223,7 +1467,7 @@ namespace alpha_mu
           CheckWorldReplayHistoryAfterHistory(candidateWorlds[i],
             information.playHistory, information.currentTrickHistory,
             "current-trick").reason);
-        result.explanation.worlds.push_back(world);
+        result.explanation.worlds.push_back(std::move(world));
         continue;
       }
       AddWorldExplanationStep(world, "current_trick", true,
@@ -1232,12 +1476,11 @@ namespace alpha_mu
       if (information.deduplicateEquivalentWorlds && ! pipeline.deduplication[i])
       {
         world.accepted = false;
-        const string key = SerializePBNWorld(candidateWorlds[i]);
-        const unsigned first = pipeline.firstSeen.find(key)->second;
-        ostringstream oss;
-        oss << "duplicate of surviving world " << first;
-        AddWorldExplanationStep(world, "deduplication", false, oss.str());
-        result.explanation.worlds.push_back(world);
+        const string dupReason =
+          string("duplicate of surviving world ") +
+          to_string(pipeline.canonicalDuplicateOf[i]);
+        AddWorldExplanationStep(world, "deduplication", false, dupReason);
+        result.explanation.worlds.push_back(std::move(world));
         continue;
       }
       if (information.deduplicateEquivalentWorlds)
@@ -1247,11 +1490,8 @@ namespace alpha_mu
       if (! pipeline.finalSelection[i])
       {
         world.accepted = false;
-        ostringstream oss;
-        oss << "deterministic sampling seed " << information.samplingSeed
-            << " skipped this world after canonical ordering";
-        AddWorldExplanationStep(world, "sampling", false, oss.str());
-        result.explanation.worlds.push_back(world);
+        AddWorldExplanationStep(world, "sampling", false, samplingSkipReason);
+        result.explanation.worlds.push_back(std::move(world));
         continue;
       }
 
@@ -1260,7 +1500,7 @@ namespace alpha_mu
           "retained by deterministic sampling");
 
       world.accepted = true;
-      result.explanation.worlds.push_back(world);
+      result.explanation.worlds.push_back(std::move(world));
     }
 
     return result;

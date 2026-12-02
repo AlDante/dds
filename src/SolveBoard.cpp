@@ -15,6 +15,7 @@
  */
 
 
+#include <exception>
 #include "SolverIF.h"
 #include "SolveBoard.h"
 #include "System.h"
@@ -44,22 +45,29 @@ void SolveSingleCommon(
   const int thrId,
   const int bno)
 {
-  futureTricks fut;
+  try
+  {
+    futureTricks fut;
 
-  START_THREAD_TIMER(thrId);
-  int res = SolveBoard(
-              param.bop->deals[bno],
-              param.bop->target[bno],
-              param.bop->solutions[bno],
-              param.bop->mode[bno],
-              &fut,
-              thrId);
-  END_THREAD_TIMER(thrId);
+    START_THREAD_TIMER(thrId);
+    int res = SolveBoard(
+                param.bop->deals[bno],
+                param.bop->target[bno],
+                param.bop->solutions[bno],
+                param.bop->mode[bno],
+                &fut,
+                thrId);
+    END_THREAD_TIMER(thrId);
 
-  if (res == 1)
-    param.solvedp->solvedBoard[bno] = fut;
-  else
-    RecordRunError(param, bno, res);
+    if (res == 1)
+      param.solvedp->solvedBoard[bno] = fut;
+    else
+      RecordRunError(param, bno, res);
+  }
+  catch (const std::exception&)
+  {
+    RecordRunError(param, bno, RETURN_UNKNOWN_FAULT);
+  }
 }
 
 
@@ -70,10 +78,8 @@ void CopySolveSingle(const vector<int>& crossrefs)
     if (crossrefs[i] == -1)
       continue;
 
-    START_THREAD_TIMER(thrId);
     param.solvedp->solvedBoard[i] = 
       param.solvedp->solvedBoard[crossrefs[i]];
-    END_THREAD_TIMER(thrId);
   }
 }
 

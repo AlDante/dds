@@ -205,33 +205,44 @@ architecture because it summarizes the compiled threading and memory setup.
 ### World and value structures
 
 - `WorldMask`
-  - Bitmask of active possible worlds.
+  - Bitmask of active possible worlds (`count <= 64`, enforced at runtime).
   - Repository invariant: bridge search compacts to at most 64 active worlds.
 
-- `OutcomeVector`
-  - One score per world, plus validity information.
-  - Used as the atomic value unit in front comparisons.
+- `FixedOutcomeValues`, `OutcomeVector`
+  - Stack-allocated `alignas(64)` `int8_t[64]` array of per-world trick counts
+    plus validity `WorldMask` (zero heap allocations).
+  - Accelerated with ARM64 NEON 16-lane SIMD for `Dominates`, `MinWith`,
+    `WinsAll`, and `Mean`.
 
 - `ParetoFront`
-  - Non-dominated set of `OutcomeVector` values.
+  - Non-dominated set of `OutcomeVector` values with in-place swap-remove
+    dominance maintenance.
   - Max nodes union fronts.
   - Min nodes form pairwise per-world minima and Pareto-reduce.
 
 ### Search and TT structures
 
-- `TTEntry`
-  - Exact alpha-mu front payload for one stored key.
-
-- `TranspositionTable`
+- `TTEntry`, `TranspositionTable`
   - Toy-search exact-front table keyed by node/depth/useful-world state.
+
+- `BridgeTTEntry`, `BridgeTranspositionTable`
+  - Bridge search transposition table storing `(hash, worldMaskBits, depth,
+    boundType, front)` with depth-aware validation (`kTTExactTerminalDepth =
+    255` for true terminal / single-world exact fronts).
+
+- `DDSDealCacheKey`, `BridgeDDSLeafCache`
+  - Lossless 40-byte binary DDS `deal` key and striped 2-way set-associative
+    thread-safe cache for single-world `SolveBoard` scores across branches and
+    iterative-deepening passes.
 
 - `BridgeSearchStats`
   - Counters for front operations, cuts, TT reuse, DDS leaf calls, and other
     optimization behavior.
 
 - `SearchExecutionContext`
-  - Explicit execution-mode bundle for DDS thread id, worker mode, benchmark
-    reporting, and bridge-search controls.
+  - Explicit execution-mode bundle for DDS thread id, parallel leaf worker
+    budget (`leafWorkers`), `BridgeDDSLeafCache` pointer, benchmark reporting,
+    and bridge-search controls.
 
 ### Bridge state and reporting structures
 
@@ -239,8 +250,12 @@ architecture because it summarizes the compiled threading and memory setup.
   - One bridge card in suit/rank form.
 
 - `BridgeState`
-  - Current alpha-mu continuation state: worlds, active mask, side to move,
+  - Public alpha-mu continuation state: worlds, active mask, side to move,
     MAX-side trick total, trump, trick leader, and current partial trick.
+
+- `CompactWorld`, `FastBridgeState` (`src/alpha_mu_bridge.cpp`)
+  - Zero-heap internal search state using 32-byte `uint16_t suit[4][4]`
+    bitboards per world and incremental O(1) Zobrist hashing.
 
 - `BridgeChild`
   - One legal child move plus its successor state.

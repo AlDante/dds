@@ -12,6 +12,40 @@ _Entries that include a `Timing stabilization` section use warmup runs plus adap
 
 _If an entry includes `Graph outliers`, those workload values remain recorded below but are shown as hollow X markers and excluded from the corresponding trend line in the graph._
 
+## 2026-12-02 — Alpha-Mu M1 Max Phases 0–2 (Thread-safety hardening, binary DDS + 8-P-core GCD leaf cache/affinity, bitboard `FastBridgeState`, NEON `OutcomeVector`, incremental Zobrist & zero-allocation world sorting)
+
+- Captured artifacts:
+  - `test/build/full_alpha_mu_runs/20261202-171048/summary.md`
+  - `test/build/full_alpha_mu_runs/20261202-171048/summary.json`
+  - `test/build/perf_runs/list9_depth2_board8_20261202-171048.log`
+- Platform: Apple M1 Max macOS host, `arm64`, Apple clang, C++17 (`-O3 -flto -mcpu=apple-m1`)
+- Changes implemented and verified:
+  - **Phase 0 (Correctness & Thread-Safety):** `std::call_once` initialization for `InitZobrist` and `TransTableL::_constantsSet`; thread-local batch state (`BatchRunState`) and atomic error flags in `SolveBoard.cpp`; `-DDDS_SCHEDULER` timer fix; depth/bound tracking in `BridgeTTEntry`; explicit `WorldMask` (>64) capacity guard; compile-time `static_assert` layout verification on `moveType`; header `using namespace std` cleanup; C++17 standardization across Makefiles.
+  - **Phase 1 (Binary DDS Leaves, 8-P-Core GCD Dispatch & Exact Leaf Cache):** Direct binary `deal` leaf construction (`MakeDDSDeal` / `MakeFastDDSDeal` + `SolveBoard` replacing `MakeDDSDealPBN` + `SolveBoardPBN`); 40-byte lossless `DDSDealCacheKey` + striped 2-way set-associative `BridgeDDSLeafCache`; Apple GCD `dispatch_apply` (`QOS_CLASS_USER_INITIATED`) across all 8 M1 Max performance cores (`hw.perflevel0.physicalcpu`) with deterministic world-to-worker slot pinning (`worldIndex % workers`) to preserve per-thread DDS `TransTableL` locality.
+  - **Phase 2 (Bitboard `FastBridgeState`, ARM64 NEON `OutcomeVector`, Incremental Zobrist & Fast World Pipeline):** Zero-heap 32-byte bitboard `CompactWorld` (`uint16_t suit[4][4]`) and `FastBridgeState` inside the alpha-mu search tree with incremental O(1) Zobrist XOR updates; stack-allocated 64-byte `FixedOutcomeValues` (`int8_t[64]`) with ARM64 NEON `Dominates`, `MinWith`, `WinsAll`, and `Mean` kernels plus in-place `ParetoFront::Insert` swap-remove; zero-allocation `ParsedWorldLess` / `ParsedWorldEqual` world sorting & deduplication and `ComputeHistoryDerivedConstructionStats`.
+- Verification gates:
+  - `make check`, full 96-test `./build/alpha_mu` suite, `-DDDS_SCHEDULER` build: PASS (`mismatches=0`)
+  - Sanitizers (`asan-check`, `ubsan-check`, `tsan-check` + full `alpha_mu` suite under ASan, UBSan, and TSan): PASS (0 errors, 0 data races)
+- Runner: `python3 test/full_alpha_mu_benchmark.py --repeats 5 --skip-build` and `make perf-bench`
+
+### Frozen Full Alpha-Mu Benchmark (`5` repeats)
+
+| Case | Baseline median (s) | New median (s) | Speedup | Min (s) | Max (s) | Median world gen (s) | Median search (s) | Median DDS leaves (s) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `play_board1_depth2_w32` | `0.051803` | `0.010614` | **4.88x** | `0.010418` | `0.011707` | `0.000070` | `0.010304` | `0.000000` |
+| `play_board3_depth2_w32` | `22.392190` | `4.058554` | **5.52x** | `3.982408` | `4.659720` | `0.617937` | `3.409036` | `3.322405` |
+
+### Component Breakdown on `play_board3_depth2_w32` (`184,756` raw worlds → `32` active worlds, `41,925` nodes, `96,330` leaf evaluations)
+
+| Component | Baseline (s) | Post-Phase 0–2 (s) | Speedup |
+| --- | ---: | ---: | ---: |
+| World generation & pipeline | `5.374536` | `0.617937` | **8.70x** |
+| Bridge alpha-mu tree (`search - dds_leaves`) | `0.561531` | `0.086631` | **6.48x** |
+| DDS leaf evaluation (cached + 8 P-cores) | `16.454370` | `3.322405` | **4.95x** |
+| **Total end-to-end wall time** | **`22.392190`** | **`4.058554`** | **5.52x** |
+
+- Secondary exact benchmark (`make perf-bench`, `hands/list9.txt` depth 2, 8 board workers): `0.008988 s` total (`0.004078 s` per board, `mismatches=0`).
+
 ## 2026-05-14 — Frozen full alpha-mu future-comparison baseline on commit `ccf40d3` (dirty)
 
 - Captured artifacts:

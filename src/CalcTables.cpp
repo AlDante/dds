@@ -103,11 +103,9 @@ void CopyCalcSingle(const vector<int>& crossrefs)
     if (crossrefs[i] == -1)
       continue;
 
-    START_THREAD_TIMER(thrId);
     for (int k = 0; k < DDS_HANDS; k++)
       cparam.solvedp->solvedBoard[i].score[k] = 
         cparam.solvedp->solvedBoard[ crossrefs[i] ].score[k];
-    END_THREAD_TIMER(thrId);
   }
 }
 
