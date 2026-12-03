@@ -128,6 +128,25 @@ namespace alpha_mu
       gActiveBridgeSearchStats->terminalFronts++;
   }
 
+  void NoteEquivalentMovesCollapsed(const unsigned count)
+  {
+    if (gActiveBridgeSearchStats != nullptr)
+      gActiveBridgeSearchStats->equivalentMovesCollapsed += count;
+  }
+
+  const char * AlphaMuObjectiveName(const AlphaMuObjective objective)
+  {
+    switch (objective)
+    {
+      case ALPHA_MU_OBJECTIVE_EXACT_TRICKS:
+        return "exact_tricks";
+      case ALPHA_MU_OBJECTIVE_CONTRACT_TARGET:
+        return "contract_target";
+      default:
+        return "unknown";
+    }
+  }
+
   // ========================================================================
   // Zobrist hashing and bridge transposition table implementation
   // ========================================================================
@@ -160,6 +179,14 @@ namespace alpha_mu
     const int trumpIdx = state.trumpSuit + 1;
     if (trumpIdx >= 0 && trumpIdx < 5)
       h ^= gZobrist.trumpSuit[trumpIdx];
+
+    if (state.objective == ALPHA_MU_OBJECTIVE_CONTRACT_TARGET)
+    {
+      const unsigned tgtIdx = static_cast<unsigned>(
+        min(max(0, state.contractTargetTricks),
+          static_cast<int>(ZobristTable::MAX_TRICKS + 1)));
+      h ^= gZobrist.contractTarget[tgtIdx];
+    }
 
     // Hash current trick cards
     for (unsigned t = 0; t < state.currentTrick.size(); t++)
@@ -204,23 +231,39 @@ namespace alpha_mu
 
   BridgeTranspositionTable::BridgeTranspositionTable(unsigned capacityHint)
   {
-    // Round up to power of 2
-    unsigned cap = 1;
+    unsigned cap = 4U;
     while (cap < capacityHint)
-      cap <<= 1;
+      cap <<= 1U;
     capacity = cap;
-    mask = cap - 1;
-    stored = 0;
-    table.resize(cap);
+    bucketCount = cap >> 2U;
+    bucketMask = bucketCount - 1U;
+    stored = 0U;
+    buckets.resize(bucketCount);
     arena.reserve(min(cap, 4096U));
   }
 
   void BridgeTranspositionTable::Clear()
   {
-    for (unsigned i = 0; i < capacity; i++)
-      table[i].occupied = false;
+    fill(buckets.begin(), buckets.end(), BridgeTTBucket());
     arena.clear();
-    stored = 0;
+    stored = 0U;
+  }
+
+  const BridgeTTEntry* BridgeTranspositionTable::ProbeEntry(
+      unsigned long long hash,
+      unsigned long long worldMaskBits) const
+  {
+    const BridgeTTBucket& bucket =
+      buckets[static_cast<unsigned>(hash) & bucketMask];
+    for (unsigned w = 0U; w < 4U; w++)
+    {
+      const BridgeTTEntry& e = bucket.ways[w];
+      if (! e.occupied)
+        return nullptr;
+      if (e.hash == hash && e.worldMaskBits == worldMaskBits)
+        return &e;
+    }
+    return nullptr;
   }
 
   const ParetoFront* BridgeTranspositionTable::Probe(
@@ -229,23 +272,14 @@ namespace alpha_mu
       std::uint8_t depth,
       TTBoundType requiredBound) const
   {
-    unsigned idx = static_cast<unsigned>(hash) & mask;
-    // Linear probing with limited search
-    for (unsigned i = 0; i < 4; i++)
+    const BridgeTTEntry * e = ProbeEntry(hash, worldMaskBits);
+    if (e != nullptr &&
+        e->boundType == requiredBound &&
+        e->boundType != TT_BOUND_MOVE_ONLY &&
+        e->frontIndex != UINT32_MAX &&
+        (e->depth == depth || e->depth == kTTExactTerminalDepth))
     {
-      const unsigned slot = (idx + i) & mask;
-      const BridgeTTEntry& e = table[slot];
-      if (! e.occupied)
-        return nullptr;
-      if (e.hash == hash && e.worldMaskBits == worldMaskBits)
-      {
-        if (e.boundType == requiredBound &&
-            (e.depth == depth || e.depth == kTTExactTerminalDepth))
-        {
-          return &arena[e.frontIndex];
-        }
-        return nullptr;
-      }
+      return &arena[e->frontIndex];
     }
     return nullptr;
   }
@@ -254,11 +288,12 @@ namespace alpha_mu
       unsigned long long hash,
       unsigned long long worldMaskBits) const
   {
-    unsigned collisions = 0;
-    const unsigned idx = static_cast<unsigned>(hash) & mask;
-    for (unsigned i = 0; i < 4; i++)
+    unsigned collisions = 0U;
+    const BridgeTTBucket& bucket =
+      buckets[static_cast<unsigned>(hash) & bucketMask];
+    for (unsigned w = 0U; w < 4U; w++)
     {
-      const BridgeTTEntry& e = table[(idx + i) & mask];
+      const BridgeTTEntry& e = bucket.ways[w];
       if (! e.occupied)
         break;
       if (e.hash == hash && e.worldMaskBits == worldMaskBits)
@@ -268,6 +303,133 @@ namespace alpha_mu
     return collisions;
   }
 
+  void BridgeTranspositionTable::StoreWithMove(
+      unsigned long long hash,
+      unsigned long long worldMaskBits,
+      const ParetoFront* front,
+      std::uint8_t depth,
+      TTBoundType boundType,
+      const BridgeMove* bestMove)
+  {
+    BridgeTTBucket& bucket = buckets[static_cast<unsigned>(hash) & bucketMask];
+    unsigned replaceWay = 0U;
+    int lowestPriority = 0x7FFFFFFF;
+
+    const auto entryPriority = [](const BridgeTTEntry& entry) -> int
+    {
+      const int kindBonus =
+        (entry.boundType == TT_BOUND_MOVE_ONLY ? 0 :
+         (entry.boundType == TT_BOUND_EXACT ? 2 : 1));
+      return static_cast<int>(entry.depth) * 4 + kindBonus;
+    };
+
+    for (unsigned w = 0U; w < 4U; w++)
+    {
+      BridgeTTEntry& e = bucket.ways[w];
+      if (! e.occupied)
+      {
+        e.hash = hash;
+        e.worldMaskBits = worldMaskBits;
+        if (front != nullptr)
+        {
+          e.frontIndex = static_cast<std::uint32_t>(arena.size());
+          arena.push_back(*front);
+        }
+        else
+        {
+          e.frontIndex = UINT32_MAX;
+        }
+        e.depth = depth;
+        e.boundType = boundType;
+        if (bestMove != nullptr && bestMove->suit >= 0 && bestMove->suit < 4)
+        {
+          e.bestMoveSuit = static_cast<std::uint8_t>(bestMove->suit);
+          e.bestMoveRank = bestMove->rank;
+        }
+        else
+        {
+          e.bestMoveSuit = 0xFFU;
+          e.bestMoveRank = '\0';
+        }
+        e.occupied = true;
+        stored++;
+        return;
+      }
+
+      if (e.hash == hash && e.worldMaskBits == worldMaskBits)
+      {
+        if (bestMove != nullptr && bestMove->suit >= 0 && bestMove->suit < 4 &&
+            (depth >= e.depth || e.bestMoveSuit >= 4U))
+        {
+          e.bestMoveSuit = static_cast<std::uint8_t>(bestMove->suit);
+          e.bestMoveRank = bestMove->rank;
+        }
+
+        if (front != nullptr)
+        {
+          const bool shouldUpgrade =
+            (e.boundType == TT_BOUND_MOVE_ONLY) ||
+            (depth > e.depth) ||
+            (depth == e.depth &&
+             (boundType == TT_BOUND_EXACT || e.boundType != TT_BOUND_EXACT));
+          if (shouldUpgrade)
+          {
+            if (e.frontIndex == UINT32_MAX)
+            {
+              e.frontIndex = static_cast<std::uint32_t>(arena.size());
+              arena.push_back(*front);
+            }
+            else
+            {
+              arena[e.frontIndex] = *front;
+            }
+            e.depth = depth;
+            e.boundType = boundType;
+          }
+        }
+        return;
+      }
+
+      const int prio = entryPriority(e);
+      if (prio < lowestPriority)
+      {
+        lowestPriority = prio;
+        replaceWay = w;
+      }
+    }
+
+    BridgeTTEntry& victim = bucket.ways[replaceWay];
+    if (front == nullptr && static_cast<int>(depth) * 4 <= lowestPriority)
+      return;
+
+    victim.hash = hash;
+    victim.worldMaskBits = worldMaskBits;
+    if (front != nullptr)
+    {
+      if (victim.frontIndex == UINT32_MAX)
+      {
+        victim.frontIndex = static_cast<std::uint32_t>(arena.size());
+        arena.push_back(*front);
+      }
+      else
+      {
+        arena[victim.frontIndex] = *front;
+      }
+    }
+    victim.depth = depth;
+    victim.boundType = boundType;
+    if (bestMove != nullptr && bestMove->suit >= 0 && bestMove->suit < 4)
+    {
+      victim.bestMoveSuit = static_cast<std::uint8_t>(bestMove->suit);
+      victim.bestMoveRank = bestMove->rank;
+    }
+    else
+    {
+      victim.bestMoveSuit = 0xFFU;
+      victim.bestMoveRank = '\0';
+    }
+  }
+
   void BridgeTranspositionTable::Store(
       unsigned long long hash,
       unsigned long long worldMaskBits,
@@ -275,51 +437,7 @@ namespace alpha_mu
       std::uint8_t depth,
       TTBoundType boundType)
   {
-    unsigned idx = static_cast<unsigned>(hash) & mask;
-    unsigned replaceSlot = idx;
-    std::uint8_t shallowestDepth = 255U;
-
-    // Linear probing: find empty or matching slot within 4 steps
-    for (unsigned i = 0; i < 4; i++)
-    {
-      const unsigned slot = (idx + i) & mask;
-      BridgeTTEntry& e = table[slot];
-      if (! e.occupied)
-      {
-        e.hash = hash;
-        e.worldMaskBits = worldMaskBits;
-        e.frontIndex = static_cast<std::uint32_t>(arena.size());
-        arena.push_back(front);
-        e.depth = depth;
-        e.boundType = boundType;
-        e.occupied = true;
-        stored++;
-        return;
-      }
-      if (e.hash == hash && e.worldMaskBits == worldMaskBits)
-      {
-        if (depth >= e.depth ||
-            (boundType == TT_BOUND_EXACT && e.boundType != TT_BOUND_EXACT))
-        {
-          arena[e.frontIndex] = front;
-          e.depth = depth;
-          e.boundType = boundType;
-        }
-        return;
-      }
-      if (e.depth < shallowestDepth)
-      {
-        shallowestDepth = e.depth;
-        replaceSlot = slot;
-      }
-    }
-    // All 4 slots occupied — replace the shallowest slot in place
-    BridgeTTEntry& victim = table[replaceSlot];
-    victim.hash = hash;
-    victim.worldMaskBits = worldMaskBits;
-    arena[victim.frontIndex] = front;
-    victim.depth = depth;
-    victim.boundType = boundType;
+    StoreWithMove(hash, worldMaskBits, &front, depth, boundType, nullptr);
   }
 
 

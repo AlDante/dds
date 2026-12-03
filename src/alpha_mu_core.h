@@ -89,6 +89,7 @@ namespace alpha_mu
     unsigned long long ddsLeafCuts;
     unsigned long long noMoveLeafCuts;
     unsigned long long terminalFronts;
+    unsigned long long equivalentMovesCollapsed;
 
     BridgeSearchStats() :
       frontInsertAttempts(0ULL),
@@ -106,7 +107,8 @@ namespace alpha_mu
       ttCuts(0ULL),
       ddsLeafCuts(0ULL),
       noMoveLeafCuts(0ULL),
-      terminalFronts(0ULL)
+      terminalFronts(0ULL),
+      equivalentMovesCollapsed(0ULL)
     {
     }
   };
@@ -127,6 +129,7 @@ namespace alpha_mu
   void NoteDDSLeafCut();
   void NoteNoMoveLeafCut();
   void NoteTerminalFront();
+  void NoteEquivalentMovesCollapsed(const unsigned count);
 
   /**
    * @brief Bit-mask representation of the currently relevant possible worlds.
@@ -331,17 +334,23 @@ namespace alpha_mu
   struct OutcomeVector
   {
     WorldMask valid;
+    std::uint64_t winBits;
     FixedOutcomeValues values;
+    bool isBinary;
 
     OutcomeVector() :
       valid(),
-      values()
+      winBits(0ULL),
+      values(),
+      isBinary(false)
     {
     }
 
     explicit OutcomeVector(const unsigned worldCount) :
       valid(WorldMask::None(worldCount)),
-      values(worldCount, 0)
+      winBits(0ULL),
+      values(worldCount, 0),
+      isBinary(false)
     {
     }
 
@@ -349,8 +358,30 @@ namespace alpha_mu
       const WorldMask& validArg,
       const vector<int>& valuesArg) :
       valid(validArg),
-      values(valuesArg)
+      winBits(0ULL),
+      values(valuesArg),
+      isBinary(false)
     {
+    }
+
+    /** @brief Construct a binary `{0, 1}` outcome vector backed by 64-bit bitmasks. */
+    static OutcomeVector MakeBinary(
+      const unsigned worldCount,
+      const std::uint64_t validBits,
+      const std::uint64_t winBitsArg)
+    {
+      OutcomeVector vec(worldCount);
+      vec.valid = WorldMask(worldCount, validBits);
+      vec.winBits = winBitsArg & vec.valid.bits;
+      vec.isBinary = true;
+      std::uint64_t w = vec.winBits;
+      while (w != 0ULL)
+      {
+        const unsigned i = static_cast<unsigned>(__builtin_ctzll(w));
+        w &= (w - 1ULL);
+        vec.values.data[i] = 1;
+      }
+      return vec;
     }
 
     /**
@@ -360,6 +391,9 @@ namespace alpha_mu
     {
       if (! (valid == other.valid))
         return false;
+
+      if (isBinary && other.isBinary)
+        return ((other.winBits & ~winBits) & valid.bits) == 0ULL;
 
       std::uint64_t m = valid.bits;
       if (m == 0ULL)
@@ -399,6 +433,12 @@ namespace alpha_mu
       if (m == 0ULL)
         return 0.0;
 
+      if (isBinary)
+      {
+        return static_cast<double>(__builtin_popcountll(winBits & m)) /
+          static_cast<double>(__builtin_popcountll(m));
+      }
+
       const unsigned n = static_cast<unsigned>(__builtin_popcountll(m));
       int sum = 0;
       while (m != 0ULL)
@@ -420,6 +460,17 @@ namespace alpha_mu
         throw runtime_error("OutcomeVector size mismatch");
 
       const unsigned n = static_cast<unsigned>(values.size());
+      if (isBinary && other.isBinary)
+      {
+        const std::uint64_t mA = valid.bits;
+        const std::uint64_t mB = other.valid.bits;
+        const std::uint64_t outValid = mA | mB;
+        const std::uint64_t outWin =
+          ((winBits & mA) & (~mB | (other.winBits & mB))) |
+          ((other.winBits & mB) & ~mA);
+        return MakeBinary(n, outValid, outWin);
+      }
+
       OutcomeVector result(n);
       result.valid = valid.Union(other.valid);
 
@@ -468,6 +519,14 @@ namespace alpha_mu
      */
     ALPHA_MU_NODISCARD OutcomeVector RestrictToUseful(const WorldMask& useful) const
     {
+      if (isBinary)
+      {
+        return MakeBinary(
+          static_cast<unsigned>(values.size()),
+          valid.bits & useful.bits,
+          winBits & useful.bits);
+      }
+
       OutcomeVector result(*this);
       const std::uint64_t dropped = valid.bits & ~useful.bits;
       result.valid = valid.Intersection(useful);
@@ -488,10 +547,25 @@ namespace alpha_mu
       const WorldMask& useful,
       const OutcomeVector& optimistic) const
     {
-      OutcomeVector result(*this);
       const unsigned n = static_cast<unsigned>(values.size());
       const std::uint64_t fullMask =
         (n == 0U ? 0ULL : (n >= 64U ? ~0ULL : ((1ULL << n) - 1ULL)));
+
+      if (isBinary && optimistic.isBinary)
+      {
+        const std::uint64_t missing = fullMask & ~valid.bits;
+        const std::uint64_t nonUsefulFill = missing & ~useful.bits;
+        const std::uint64_t optFill =
+          missing & useful.bits & optimistic.valid.bits;
+        const std::uint64_t outValid = valid.bits | nonUsefulFill | optFill;
+        const std::uint64_t outWin =
+          (winBits & valid.bits) | (optimistic.winBits & optFill);
+        return MakeBinary(n, outValid, outWin);
+      }
+
+      OutcomeVector result(*this);
+      result.isBinary = false;
+      result.winBits = 0ULL;
       std::uint64_t missing = fullMask & ~result.valid.bits;
       while (missing != 0ULL)
       {
@@ -822,23 +896,32 @@ namespace alpha_mu
      */
     ALPHA_MU_NODISCARD WorldMask UsefulWorlds() const
     {
-      WorldMask useful = WorldMask::None(worldCount);
-      for (unsigned w = 0; w < worldCount; w++)
+      const std::uint64_t fullMask =
+        (worldCount == 0U ? 0ULL :
+         (worldCount >= 64U ? ~0ULL : ((1ULL << worldCount) - 1ULL)));
+      std::uint64_t usefulBits = 0ULL;
+      for (const auto& vector : vectors)
       {
-        bool keep = false;
-        for (const auto& vector : vectors)
+        if (vector.isBinary)
         {
-          if (! vector.valid.Has(w) || vector.values[w] > 0)
+          usefulBits |= (~vector.valid.bits | vector.winBits) & fullMask;
+        }
+        else
+        {
+          usefulBits |= (~vector.valid.bits) & fullMask;
+          std::uint64_t m = vector.valid.bits & ~usefulBits;
+          while (m != 0ULL)
           {
-            keep = true;
-            break;
+            const unsigned w = static_cast<unsigned>(__builtin_ctzll(m));
+            m &= (m - 1ULL);
+            if (vector.values.data[w] > 0)
+              usefulBits |= (1ULL << w);
           }
         }
-
-        if (keep)
-          useful.bits |= (1ULL << w);
+        if (usefulBits == fullMask)
+          break;
       }
-      return useful;
+      return WorldMask(worldCount, usefulBits);
     }
 
     /** @brief Return the union of worlds mentioned by any vector in the front. */
@@ -877,13 +960,29 @@ namespace alpha_mu
      */
     ALPHA_MU_NODISCARD bool WinsAll(const WorldMask& useful) const
     {
+      const std::uint64_t u = useful.bits;
+      if (u == 0ULL)
+        return ! vectors.empty();
+
       for (const auto& vector : vectors)
       {
-        bool wins = true;
-        for (unsigned w = 0; w < useful.count; w++)
+        if (vector.isBinary)
         {
-          if (useful.Has(w) &&
-              (! vector.valid.Has(w) || vector.values[w] <= 0))
+          if ((vector.winBits & u) == u)
+            return true;
+          continue;
+        }
+
+        if ((vector.valid.bits & u) != u)
+          continue;
+
+        std::uint64_t m = u;
+        bool wins = true;
+        while (m != 0ULL)
+        {
+          const unsigned w = static_cast<unsigned>(__builtin_ctzll(m));
+          m &= (m - 1ULL);
+          if (vector.values.data[w] <= 0)
           {
             wins = false;
             break;
@@ -1250,6 +1349,17 @@ namespace alpha_mu
   };
 
 
+  /** @brief Payoff objective evaluated by bridge-backed alpha-mu search. */
+  enum AlphaMuObjective
+  {
+    ALPHA_MU_OBJECTIVE_EXACT_TRICKS = 0,
+    ALPHA_MU_OBJECTIVE_CONTRACT_TARGET = 1
+  };
+
+  /** @brief Stable text name for an alpha-mu payoff objective. */
+  const char * AlphaMuObjectiveName(const AlphaMuObjective objective);
+
+
   /**
    * @brief Bridge continuation state searched by alpha-mu.
    *
@@ -1267,6 +1377,8 @@ namespace alpha_mu
     int trumpSuit;
     int trickLeader;
     int leadSuit;
+    AlphaMuObjective objective;
+    int contractTargetTricks;
     vector<BridgeMove> currentTrick;
     vector<int> currentTrickPlayers;
 
@@ -1279,6 +1391,8 @@ namespace alpha_mu
       trumpSuit(-1),
       trickLeader(0),
       leadSuit(-1),
+      objective(ALPHA_MU_OBJECTIVE_EXACT_TRICKS),
+      contractTargetTricks(0),
       currentTrick(),
       currentTrickPlayers()
     {
@@ -2044,6 +2158,8 @@ namespace alpha_mu
     bool hasOptimisticValues;
     OutcomeVector optimisticValues;
     bool requireExactTTFronts;
+    bool collapseEquivalentMoves;
+    bool enableMoveOrdering;
 
     BridgeSearchControlContext() :
       enableAncestorCuts(false),
@@ -2052,7 +2168,9 @@ namespace alpha_mu
       upperMaxFronts(),
       hasOptimisticValues(false),
       optimisticValues(),
-      requireExactTTFronts(false)
+      requireExactTTFronts(false),
+      collapseEquivalentMoves(true),
+      enableMoveOrdering(true)
     {
     }
   };
@@ -2410,6 +2528,8 @@ namespace alpha_mu
     int prefixCards;
     unsigned samplingSeed;
     AlphaMuDecisionPolicy decisionPolicy;
+    AlphaMuObjective objective;
+    int contractTargetTricks;
 
     AlphaMuDecisionPointRequest() :
       deal(),
@@ -2422,7 +2542,9 @@ namespace alpha_mu
       timeBudgetSeconds(0.0),
       prefixCards(-1),
       samplingSeed(42U),
-      decisionPolicy(ALPHA_MU_DECISION_POLICY_MU)
+      decisionPolicy(ALPHA_MU_DECISION_POLICY_MU),
+      objective(ALPHA_MU_OBJECTIVE_EXACT_TRICKS),
+      contractTargetTricks(-1)
     {
       memset(&deal, 0, sizeof(deal));
       informationOverrides.deriveFollowSuitConstraints = true;
@@ -2447,6 +2569,10 @@ namespace alpha_mu
   bool WorldCanPlayMove( const ParsedWorld& world, const int player, const int leadSuit, const BridgeMove& move);
   /** @brief Generate the union of legal moves across all surviving worlds. */
   vector<BridgeMove> GenerateBridgeMoves(const BridgeState& state);
+  /** @brief Generate legal moves collapsed by exact multi-world rank equivalence. */
+  vector<BridgeMove> GenerateEquivalentCollapsedBridgeMoves(const BridgeState& state);
+  /** @brief Project an exact-tricks Pareto front onto a binary `{0, 1}` contract-target Pareto front. */
+  ParetoFront ThresholdFrontToContractTarget(const ParetoFront& exactFront, const int targetTricks);
   /** @brief Apply one move, eliminating worlds where that move was illegal. */
   BridgeState PlayBridgeMove( const BridgeState& state, const BridgeMove& move);
   /** @brief Expand the bridge state into legal move/state children. */
@@ -2554,6 +2680,8 @@ namespace alpha_mu
   string ResolvePath(const string& candidate);
   /** @brief Construct an exact front for a single surviving world. */
   ParetoFront MakeSingleWorldFront( const unsigned worldCount, const unsigned world, const int value);
+  /** @brief Construct a binary `{0, 1}` front for a single surviving world. */
+  ParetoFront MakeSingleWorldBinaryFront( const unsigned worldCount, const unsigned world, const int winBit);
   /** @brief Return the sole surviving world index, or fail if the mask is empty. */
   unsigned SoleWorldIndex(const WorldMask& mask);
   /** @brief Evaluate the best value assigned to one world by a front. */
@@ -2668,6 +2796,8 @@ namespace alpha_mu
     unsigned long long ttCollisions;
     AlphaMuDecisionPolicy requestedDecisionPolicy;
     AlphaMuDecisionPolicy appliedDecisionPolicy;
+    AlphaMuObjective objective;
+    int contractTargetTricks;
     bool valid;
 
     AlphaMuSolveResult() :
@@ -2720,6 +2850,8 @@ namespace alpha_mu
       ttCollisions(0),
       requestedDecisionPolicy(ALPHA_MU_DECISION_POLICY_MU),
       appliedDecisionPolicy(ALPHA_MU_DECISION_POLICY_MU),
+      objective(ALPHA_MU_OBJECTIVE_EXACT_TRICKS),
+      contractTargetTricks(0),
       valid(false)
     {
     }
@@ -2880,6 +3012,7 @@ namespace alpha_mu
     unsigned long long trumpSuit[NUM_SUITS + 1];
     unsigned long long currentTrickCard[NUM_SEATS][NUM_SUITS][NUM_RANKS];
     unsigned long long worldMaskBit[MAX_WORLDS];
+    unsigned long long contractTarget[MAX_TRICKS + 2];
 
     void Init(unsigned long long seed = 0x12345678ABCDEF01ULL)
     {
@@ -2900,7 +3033,8 @@ namespace alpha_mu
   {
     TT_BOUND_EXACT = 0,
     TT_BOUND_LOWER = 1,
-    TT_BOUND_UPPER = 2
+    TT_BOUND_UPPER = 2,
+    TT_BOUND_MOVE_ONLY = 3
   };
 
   /** @brief Sentinel TT depth indicating a true end-of-deal / single-world exact front valid at all search depths. */
@@ -2913,31 +3047,63 @@ namespace alpha_mu
     std::uint32_t frontIndex;
     std::uint8_t depth;
     TTBoundType boundType;
+    std::uint8_t bestMoveSuit;
+    char bestMoveRank;
     bool occupied;
+    std::uint8_t pad[7];
+
     BridgeTTEntry() :
-      hash(0),
-      worldMaskBits(0),
-      frontIndex(0U),
-      depth(0),
+      hash(0ULL),
+      worldMaskBits(0ULL),
+      frontIndex(UINT32_MAX),
+      depth(0U),
       boundType(TT_BOUND_EXACT),
-      occupied(false)
+      bestMoveSuit(0xFFU),
+      bestMoveRank('\0'),
+      occupied(false),
+      pad{0U, 0U, 0U, 0U, 0U, 0U, 0U}
     {
     }
   };
+
+  static_assert(sizeof(BridgeTTEntry) == 32U,
+    "BridgeTTEntry must be 32 bytes so 4 ways fit in one 128-byte Apple Silicon L2 cache line");
+
+  struct alignas(128) BridgeTTBucket
+  {
+    BridgeTTEntry ways[4];
+  };
+
+  static_assert(sizeof(BridgeTTBucket) == 128U,
+    "BridgeTTBucket must occupy exactly one 128-byte Apple Silicon L2 cache line");
 
   class BridgeTranspositionTable
   {
   public:
     explicit BridgeTranspositionTable(unsigned capacityHint = 1U << 20);
     void Clear();
+    const BridgeTTEntry * ProbeEntry(
+      unsigned long long hash,
+      unsigned long long worldMaskBits) const;
     const ParetoFront * Probe(
       unsigned long long hash,
       unsigned long long worldMaskBits,
       std::uint8_t depth = 0U,
       TTBoundType requiredBound = TT_BOUND_EXACT) const;
+    const ParetoFront& FrontAt(const std::uint32_t frontIndex) const
+    {
+      return arena[frontIndex];
+    }
     unsigned CountProbeCollisions(
       unsigned long long hash,
       unsigned long long worldMaskBits) const;
+    void StoreWithMove(
+      unsigned long long hash,
+      unsigned long long worldMaskBits,
+      const ParetoFront * front,
+      std::uint8_t depth,
+      TTBoundType boundType,
+      const BridgeMove * bestMove);
     void Store(
       unsigned long long hash,
       unsigned long long worldMaskBits,
@@ -2946,11 +3112,13 @@ namespace alpha_mu
       TTBoundType boundType = TT_BOUND_EXACT);
     unsigned Size() const { return stored; }
     unsigned Capacity() const { return capacity; }
+    unsigned BucketCount() const { return bucketCount; }
   private:
-    vector<BridgeTTEntry> table;
+    vector<BridgeTTBucket> buckets;
     vector<ParetoFront> arena;
     unsigned capacity;
-    unsigned mask;
+    unsigned bucketCount;
+    unsigned bucketMask;
     unsigned stored;
   };
 
@@ -2984,7 +3152,9 @@ namespace alpha_mu
     }
   };
 
-  DDSDealCacheKey MakeDDSDealCacheKey(const deal& dl);
+  DDSDealCacheKey MakeDDSDealCacheKey(
+    const deal& dl,
+    int ddsTarget = -1);
   std::uint64_t HashDDSDealCacheKey(const DDSDealCacheKey& key);
 
   class BridgeDDSLeafCache

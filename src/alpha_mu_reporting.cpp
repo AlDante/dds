@@ -325,6 +325,11 @@ namespace alpha_mu
          << ", play prefix=" << result.prefixPlayLength
          << "/" << result.fullPlayLength << " cards" << endl;
     cout << "  Depth searched: " << result.depthSearched << " tricks" << endl;
+    if (result.objective == ALPHA_MU_OBJECTIVE_CONTRACT_TARGET)
+    {
+      cout << "  Objective: " << AlphaMuObjectiveName(result.objective)
+           << " (target_tricks=" << result.contractTargetTricks << ")" << endl;
+    }
     cout << "  Worlds: " << result.survivingWorldCount
          << " surviving / " << result.worldCount << " raw" << endl;
     cout << "  Root front: " << result.rootFront.vectors.size()
@@ -592,6 +597,9 @@ namespace alpha_mu
          << " optimistic_completions=" << result.bridgeSearchStats.optimisticCompletions
          << " decision_policy=" << AlphaMuDecisionPolicyName(result.appliedDecisionPolicy)
          << " chosen_weighted=" << result.chosenMoveWeightedScore
+         << " equivalent_collapsed=" << result.bridgeSearchStats.equivalentMovesCollapsed
+         << " objective=" << AlphaMuObjectiveName(result.objective)
+         << " target_tricks=" << result.contractTargetTricks
          << endl;
 
     cout << setprecision(3);

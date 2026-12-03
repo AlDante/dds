@@ -51,12 +51,15 @@ worlds may be active in any bridge search state.
 
 ### `OutcomeVector`
 
-A per-world outcome array with a validity mask. `values[i]` holds the number of
-tricks declarer makes in world `i`. `valid` is a `WorldMask` indicating which
-entries are meaningful.
+A per-world outcome array with a validity mask (`FixedOutcomeValues` + `WorldMask`).
+In `EXACT_TRICKS` mode, `values[i]` holds the exact number of tricks Max makes in
+world `i`. In `CONTRACT_TARGET` mode (`isBinary == true`), `winBits` is a `uint64_t`
+bitmask recording which worlds achieve `contractTargetTricks`, enabling 1-cycle
+64-bit bitwise `Dominates`, `MinWith`, `RestrictToUseful`, `CompleteOptimistically`,
+`UsefulWorlds`, `WinsAll`, and `Mean` operations alongside synchronized `values`.
 
 **Invariant**: every set bit in `valid` must correspond to an active world in
-the enclosing search state.
+the enclosing search state, and `winBits` is always a subset of `valid.bits`.
 
 ### `ParetoFront`
 
@@ -70,20 +73,28 @@ front has one dominating the other on all valid worlds simultaneously.
 ### `BridgeState`
 
 The full state for one bridge-backed alpha-mu search node: the set of worlds,
-each world's card distribution, the current trick state, and the active-world
-mask.
+each world's card distribution, the current trick state, the active-world mask,
+the payoff `objective` (`ALPHA_MU_OBJECTIVE_EXACT_TRICKS` or
+`ALPHA_MU_OBJECTIVE_CONTRACT_TARGET`), and `contractTargetTricks`.
 
 **Invariant**: `worlds.size()` must match `possibleWorlds.count`, and
 `activeWorlds` must be a subset of the compacted world vector indices.
 
-### `TranspositionTable`
+### `BridgeTranspositionTable`
 
-Maps bridge-state keys (serialized position + useful-world mask) to stored
-Pareto fronts.
+A 4-way set-associative transposition table structured as 128-byte Apple Silicon
+cache-line-aligned `BridgeTTBucket` buckets (`4 × 32`-byte `BridgeTTEntry` ways),
+keyed by `(hash, worldMaskBits)` (including `contractTargetTricks` in Zobrist
+hashing when in `CONTRACT_TARGET` mode) with `depth`, `TTBoundType` (`TT_BOUND_EXACT`,
+`TT_BOUND_LOWER`, `TT_BOUND_UPPER`, `TT_BOUND_MOVE_ONLY`), and `bestMove`.
 
-**Invariant**: stored fronts are exact under the current search semantics.
-Optimistic-cut fronts are never stored. Later ancestor-front slices must
-tighten reuse semantics before being stored.
+**Invariant**: `TT_BOUND_EXACT` entries are stored only when all children were
+evaluated without non-exact cuts; `TT_BOUND_LOWER` (from Max cut-on-win on an
+exact winning child) and `TT_BOUND_UPPER` (from Min alpha-cut on upper-sound
+children with full active-world validity) are reused only when depth matches,
+`enableAncestorCuts` is active, and the bound proves a cut under the current
+ancestor context. `TT_BOUND_MOVE_ONLY` entries supply internal move ordering
+across iterative deepening without returning a cached front.
 
 ## Bridge-search invariants
 
@@ -139,10 +150,13 @@ enforced by debug-only assertions.
 | Optimistic completion | Implemented | Default decision-point / root-report path now enables ancestor-front comparison; explicit conservative contexts remain available for exact regressions |
 | Early cut | Implemented | Default decision path now uses nearest-ancestor early cut with exact-only TT storage |
 | Deep alpha cut | Implemented | Default decision path now applies deep alpha cuts against earlier ancestor Max fronts |
-| Cut-on-win | Implemented | Max-node stops once a child front wins in every useful world |
+| Cut-on-win | Implemented | Max-node stops once a child front wins in every useful world (`TT_BOUND_LOWER` cached) |
 | Root cut | Implemented | Default decision-point / root-report iterative deepening now applies root-cut on stable root mu |
-| Exact-front TT reuse | Implemented | World-mask keyed exact entries are retained, optimistic-cut fronts are not stored, and the default decision path now uses those exact-only reuse semantics |
-| DDS-backed leaf evaluation | Implemented | Core real-engine leaf oracle |
+| Exact & bounded TT reuse | Implemented | 4-way 128-byte-aligned TT retains entries across ID depths with `EXACT`, `LOWER`, `UPPER`, and `MOVE_ONLY` semantics |
+| Contract-target objective | Implemented | Zero-window DDS (`target >= 1, solutions = 1`), early win/loss cuts, and 64-bit `winBits` binary fronts |
+| Equivalent-card collapsing | Implemented | Collapses ranks with identical active-world ownership and zero intervening unplayed/current-trick ranks |
+| Internal move ordering | Implemented | Orders internal Max/Min moves by TT `bestMove`, per-ply killer moves, history heuristic, and tactical card ranks |
+| DDS-backed leaf evaluation | Implemented | Direct binary `SolveBoard` oracle with 256-stripe `BridgeDDSLeafCache` and 8-P-core GCD dispatch |
 | Bridge root reporting | Implemented | Practical reporting present |
 
 ## Search-control flow

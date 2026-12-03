@@ -12,6 +12,43 @@ _Entries that include a `Timing stabilization` section use warmup runs plus adap
 
 _If an entry includes `Graph outliers`, those workload values remain recorded below but are shown as hollow X markers and excluded from the corresponding trend line in the graph._
 
+## 2026-12-03 — Alpha-Mu M1 Max Phase 3 (Contract-target zero-window DDS + binary bitmask fronts, equivalent-card collapsing, internal move ordering & 4-way 128-byte-aligned TT bounds)
+
+- Captured artifacts:
+  - `test/build/full_alpha_mu_runs/20261203-090303/summary.md`
+  - `test/build/full_alpha_mu_runs/20261203-090303/summary.json`
+  - `test/build/phase3_depth_bench.log`
+- Platform: Apple M1 Max macOS host, `arm64`, Apple clang, C++17 (`-O3 -flto -mcpu=apple-m1`)
+- Changes implemented and verified:
+  - **Contract-Target Objective Mode (`ALPHA_MU_OBJECTIVE_CONTRACT_TARGET`):** Zero-window DDS leaf evaluation (`target >= 1, solutions = 1`), target-disambiguated `DDSDealCacheKey`, early terminal win/loss cuts (`TryFastBridgeEarlyContractCut`), automatic remaining-target derivation from `contractLevel` and prior play history, `--objective` / `--target` CLI flags, and 64-bit `winBits` binary fast paths in `OutcomeVector` / `ParetoFront`.
+  - **Equivalent-Card Collapsing (`GenerateFastBridgeMoves` / `GenerateEquivalentCollapsedBridgeMoves`):** Multi-world rank equivalence collapsing across active worlds whenever two ranks share identical ownership masks with zero intervening unplayed or `currentTrick` cards (`7,031` internal moves collapsed on `play_board3_depth2_w32`).
+  - **Internal Move Ordering (`OrderFastBridgeMoves`):** Orders internal Max/Min moves by TT `bestMove`, 2-slot per-ply killer moves, `[seat][suit][rank]` history heuristic, and bridge tactical heuristics (cheapest trick winner on 4th hand, honour leads, low leads/discards).
+  - **4-Way Cache-Line-Aligned Transposition Table & Bounds (`BridgeTTBucket` / `BridgeTranspositionTable`):** `alignas(128)` 4-way set-associative buckets (`4 × 32`-byte `BridgeTTEntry` ways = 1 M1 Max L2 cache line) with depth-preferred replacement, `TT_BOUND_EXACT` / `TT_BOUND_LOWER` / `TT_BOUND_UPPER` / `TT_BOUND_MOVE_ONLY`, and `bestMove` persistence across iterative deepening.
+- Verification gates:
+  - `make check` and full 97-test `./build/alpha_mu` suite (including differential equivalence and all-target `CONTRACT_TARGET` vs thresholded `EXACT_TRICKS` oracles): PASS (`mismatches=0`)
+  - Sanitizers (`asan-check`, `ubsan-check`, `tsan-check` + full `alpha_mu` suite under ASan, UBSan, and TSan): PASS (0 errors, 0 data races)
+
+### Frozen Full Alpha-Mu Benchmark & Contract-Target Mode (`5` repeats)
+
+| Case | Baseline (`ccf40d3`) (s) | Phase 0–2 (`6914983`) (s) | Phase 3 median (s) | Min (s) | Speedup vs Baseline | Median search (s) | Median DDS leaves (s) | Nodes | DDS leaf calls |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `play_board1_depth2_w32` (`exact_tricks`) | `0.051803` | `0.010614` | `0.013184` | `0.012589` | **3.93x** | `0.012811` | `0.000000` | `44` | `0` |
+| `play_board3_depth2_w32` (`exact_tricks`) | `22.392190` | `4.058554` | **`3.293814`** | `2.672488` | **6.80x** (search **8.14x**) | **`2.091114`** | **`1.989639`** | **`21,423`** (−48.9%) | **`42,357`** (−56.0%) |
+| `play_board3_depth2_w32` (`contract_target=9`) | `22.392190` | — | **`1.691593`** | **`1.538061`** | **13.24x** (search **17.17x**) | **`0.991017`** | **`0.925212`** | **`12,117`** (−71.1%) | **`23,593`** (−75.5%) |
+
+### Multi-Depth Scaling (`alpha_mu_play.txt` Board 1, 28-card prefix, `8` worlds)
+
+| Depth | Objective | Wall time (s) | Search (s) | DDS leaves (s) | Nodes | DDS leaf calls | TT hit rate | Collapsed moves |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 2 | `exact_tricks` | `0.081026` | `0.077770` | `0.063124` | `1,465` | `1,138` | `18.6%` | `460` |
+| 2 | `contract_target=3` | `0.077203` | `0.073990` | `0.058730` | `1,465` | `1,138` | `18.6%` | `460` |
+| 3 | `exact_tricks` | `0.170373` | `0.167119` | `0.149436` | `4,729` | `2,054` | `19.3%` | `1,577` |
+| 3 | `contract_target=3` | `0.143908` | `0.140591` | `0.122835` | `4,729` | `1,590` | `19.3%` | `1,577` |
+| 4 | `exact_tricks` | `0.226214` | `0.223055` | `0.203966` | `8,695` | `2,517` | `24.3%` | `2,635` |
+| 4 | `contract_target=3` | **`0.182189`** | **`0.178829`** | **`0.159790`** | **`7,549`** | **`1,873`** | `24.3%` | `2,272` |
+
+- Board-parallel exact benchmark (`hands/list9.txt`, 8 board workers, `mismatches=0`): depth 2 `0.008557 s`, depth 3 `0.008841 s`, depth 4 `0.010897 s`.
+
 ## 2026-12-02 — Alpha-Mu M1 Max Phases 0–2 (Thread-safety hardening, binary DDS + 8-P-core GCD leaf cache/affinity, bitboard `FastBridgeState`, NEON `OutcomeVector`, incremental Zobrist & zero-allocation world sorting)
 
 - Captured artifacts:

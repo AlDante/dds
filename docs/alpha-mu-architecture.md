@@ -49,15 +49,21 @@ engine itself.
 ### Value representation
 
 `FixedOutcomeValues` / `OutcomeVector`
-: stack-allocated 64-byte `alignas(64)` `int8_t[64]` per-world trick scores plus validity mask. On Apple Silicon (`__ARM_NEON`), `Dominates`, `MinWith`, `WinsAll`, and `Mean` execute as vectorized 16-lane `int8x16_t` NEON kernels with zero heap allocations.
+: stack-allocated 64-byte `alignas(16)` `int8_t[64]` per-world trick scores plus validity mask, augmented with a 64-bit `winBits` + `isBinary` fast path for `ALPHA_MU_OBJECTIVE_CONTRACT_TARGET` (`{0, 1}` outcomes). On Apple Silicon (`__ARM_NEON`), multi-valued `Dominates`, `MinWith`, `WinsAll`, and `Mean` execute as vectorized 16-lane `int8x16_t` NEON kernels, while binary `{0, 1}` fronts execute as single-cycle 64-bit bitwise operations.
 
 `ParetoFront`
-: a non-dominated set of `OutcomeVector` values maintained with in-place swap-remove insertion.
+: a non-dominated set of `OutcomeVector` values maintained with in-place swap-remove insertion, plus `ThresholdFrontToContractTarget()` for exact projection onto `{0, 1}` contract-making objectives.
 
-### DDS leaf evaluation & caching
+### DDS leaf evaluation, objective modes & caching
+
+`AlphaMuObjective` (`EXACT_TRICKS` vs `CONTRACT_TARGET`)
+: bridge search supports both exact trick maximization (`target = -1` DDS leaves) and classic Cazenave–Legras–Ventos binary contract-making probability (`target = neededTricks`, `solutions = 1` zero-window DDS leaves, plus early terminal cuts whenever `maxTricksWon >= contractTargetTricks` or `maxTricksWon + remainingTricks < contractTargetTricks`).
 
 `DDSDealCacheKey` / `BridgeDDSLeafCache`
-: a lossless 40-byte binary deal bijection (`uint64_t cards[4]` + `meta`) backed by a thread-safe 256-stripe, 2-way set-associative exact score cache. Unique leaf cache misses are solved directly via binary `SolveBoard` and dispatched in parallel across M1 Max performance cores (`dispatch_apply` with `QOS_CLASS_USER_INITIATED`) using deterministic `worldIndex % workers` slot affinity to preserve per-thread DDS `TransTableL` reuse.
+: a lossless 40-byte binary deal bijection (`uint64_t cards[4]` + `meta`, encoding both exact and zero-window `ddsTarget` queries) backed by a thread-safe 256-stripe, 2-way set-associative score cache. Unique leaf cache misses are solved directly via binary `SolveBoard` and dispatched in parallel across M1 Max performance cores (`dispatch_apply` with `QOS_CLASS_USER_INITIATED`) using deterministic `worldIndex % workers` slot affinity to preserve per-thread DDS `TransTableL` reuse.
+
+`BridgeTranspositionTable` / `BridgeTTBucket`
+: a 4-way set-associative transposition table aligned to 128-byte Apple Silicon L2 cache lines (`4 × 32`-byte `BridgeTTEntry` ways) with depth-preferred replacement, `EXACT` / `LOWER` / `UPPER` / `MOVE_ONLY` bound tracking, and `bestMove` hints persisted across iterative-deepening passes. Equivalent-card collapsing (`GenerateFastBridgeMoves`) and internal move ordering (`OrderFastBridgeMoves`: TT best move → 2-slot killer moves → history heuristic → tactical card scoring) cut internal branching and accelerate cut-on-win and alpha-cuts.
 
 This is the algorithmic heart of alpha-mu. The solver does not back up a single
 scalar score. It backs up a front of incomparable world-score vectors.

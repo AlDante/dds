@@ -5059,8 +5059,9 @@ namespace alpha_mu
     {
       Check(first.rootReport.children[i].validWorlds.PopCount() > 0,
         "every practical multi-world depth-3 child should cover at least one surviving world");
-      Check(first.rootReport.children[i].ddsLeafCalls > 0,
-        "every practical multi-world depth-3 child should reach DDS leaves on the deeper practical continuation");
+      Check(first.rootReport.children[i].searchNodes > 0 &&
+            (first.rootReport.children[i].ddsLeafCalls > 0 || first.ttHits > 0),
+        "every practical multi-world depth-3 child should record search activity and reach DDS leaves or exact shared-TT transpositions");
     }
   }
 
@@ -5421,6 +5422,283 @@ namespace alpha_mu
     const ParetoFront withTT = SearchBridgeStateWithTT(state, 2, ctx, &tt, &ttStats);
     Check(noTT.ToString() == withTT.ToString(),
       "FastBridgeState incremental Zobrist TT search must match non-TT search at depth 2");
+  }
+
+  static void TestPhase3ContractTargetEquivalenceAndPruning()
+  {
+    SetMaxThreads(0);
+    InitZobrist();
+
+    // 1. Equivalent-card collapsing unit invariants:
+    //    - Touching cards with identical world-mask & no intervening cards collapse to highest rank.
+    //    - Cards with differing world-masks MUST NOT collapse.
+    //    - Cards separated by an opponent's unplayed card or a currentTrick card MUST NOT collapse.
+    {
+      BridgeState eqState;
+      eqState.playerToMove = SEAT_EAST;
+      eqState.leadSuit = SUIT_DIAMONDS;
+      eqState.possibleWorlds = WorldMask(2, 0x3ULL);
+      // East holds DJ, DT in both worlds; D9, D8, D7 only in world 1.
+      eqState.worlds.push_back(ParsePBNWorld(
+        "N:AKQ2.JT9.AKQ.JT9 76543.876.JT.876 JT98.AKQ.432.AKQ .5432.98765.5432"));
+      eqState.worlds.push_back(ParsePBNWorld(
+        "N:AKQ2.JT9.AKQ.JT9 76543..JT987.876 JT98.AKQ.432.AKQ .8765432.65.5432"));
+
+      const vector<BridgeMove> collapsed = GenerateEquivalentCollapsedBridgeMoves(eqState);
+      // DJ & DT collapse to DJ; D9, D8, D7 (world 1 only, no intervening cards in world 1) collapse to D9!
+      Check(collapsed.size() == 2U &&
+            collapsed[0] == BridgeMove(SUIT_DIAMONDS, '9') &&
+            collapsed[1] == BridgeMove(SUIT_DIAMONDS, 'J'),
+        "Equivalent-card collapsing must collapse within identical world-masks while keeping distinct world-masks separate");
+
+      // Now test intervening card on the current trick: North already played S8 in currentTrick,
+      // and East holds S9 and S7 in a single world -> S9 beats S8 while S7 loses to S8!
+      BridgeState trickSplit;
+      trickSplit.playerToMove = SEAT_EAST;
+      trickSplit.trickLeader = SEAT_NORTH;
+      trickSplit.leadSuit = SUIT_SPADES;
+      trickSplit.possibleWorlds = WorldMask(1, 0x1ULL);
+      trickSplit.currentTrick.push_back(BridgeMove(SUIT_SPADES, '8'));
+      trickSplit.currentTrickPlayers.push_back(SEAT_NORTH);
+      trickSplit.worlds.push_back(ParsePBNWorld("N:.A.. 97... K2... Q3..."));
+
+      const vector<BridgeMove> trickMoves = GenerateEquivalentCollapsedBridgeMoves(trickSplit);
+      Check(trickMoves.size() == 2U &&
+            trickMoves[0] == BridgeMove(SUIT_SPADES, '7') &&
+            trickMoves[1] == BridgeMove(SUIT_SPADES, '9'),
+        "Equivalent-card collapsing must not collapse ranks split by a card already on the table in currentTrick");
+    }
+
+    // 2. Binary OutcomeVector bitmask fast-path invariants (>32 worlds)
+    {
+      const unsigned wc = 40U;
+      const std::uint64_t validA = 0xFF00FF00FFULL;
+      const std::uint64_t winA = 0xF000F000F0ULL;
+      const std::uint64_t winB = 0x3000300030ULL;
+      const OutcomeVector binA = OutcomeVector::MakeBinary(wc, validA, winA);
+      const OutcomeVector binB = OutcomeVector::MakeBinary(wc, validA, winB);
+      Check(binA.isBinary && binB.isBinary,
+        "MakeBinary should tag binary outcome vectors for 64-bit bitmask operations");
+      Check(binA.Dominates(binB) && ! binB.Dominates(binA),
+        "Binary OutcomeVector::Dominates should enforce bitmask subset dominance");
+      const OutcomeVector minAB = binA.MinWith(binB);
+      Check(minAB.isBinary && minAB.winBits == winB && minAB.valid.bits == validA,
+        "Binary OutcomeVector::MinWith should compute bitwise win intersection");
+      ParetoFront binFront(wc);
+      binFront.Insert(binA);
+      Check(binFront.WinsAll(WorldMask(wc, winB)) &&
+            ! binFront.WinsAll(WorldMask(wc, validA)),
+        "Binary ParetoFront::WinsAll should test bitwise inclusion in O(1)");
+    }
+
+    // 3. 4-way set-associative 128-byte-aligned BridgeTranspositionTable & bounds
+    {
+      Check(sizeof(BridgeTTEntry) == 32U &&
+            sizeof(BridgeTTBucket) == 128U &&
+            alignof(BridgeTTBucket) == 128U,
+        "BridgeTTBucket must occupy one 128-byte Apple Silicon L2 cache line with 4x32-byte ways");
+
+      BridgeTranspositionTable assocTT(16U); // 16 entries = 4 buckets of 4 ways
+      Check(assocTT.Capacity() == 16U && assocTT.BucketCount() == 4U,
+        "BridgeTranspositionTable should allocate capacity / 4 cache-line buckets");
+
+      ParetoFront f1(2U);
+      f1.Insert(MakeBinaryOutcome("10"));
+      ParetoFront f2(2U);
+      f2.Insert(MakeBinaryOutcome("01"));
+
+      const BridgeMove mvS7(SUIT_SPADES, '7');
+      const BridgeMove mvHA(SUIT_HEARTS, 'A');
+      // Put 4 distinct keys into bucket 1 (hashes 1, 5, 9, 13 all map to hash & 3 == 1)
+      assocTT.StoreWithMove(1ULL, 0x3ULL, nullptr, 1U, TT_BOUND_MOVE_ONLY, &mvS7);
+      assocTT.StoreWithMove(5ULL, 0x3ULL, &f1, 2U, TT_BOUND_EXACT, &mvHA);
+      assocTT.StoreWithMove(9ULL, 0x3ULL, &f2, 2U, TT_BOUND_LOWER, &mvHA);
+      assocTT.StoreWithMove(13ULL, 0x3ULL, &f1, 3U, TT_BOUND_UPPER, &mvHA);
+
+      Check(assocTT.ProbeEntry(1ULL, 0x3ULL) != nullptr &&
+            assocTT.ProbeEntry(5ULL, 0x3ULL) != nullptr &&
+            assocTT.ProbeEntry(9ULL, 0x3ULL) != nullptr &&
+            assocTT.ProbeEntry(13ULL, 0x3ULL) != nullptr,
+        "4-way set-associative bucket must retain 4 colliding keys simultaneously without eviction");
+
+      // 5th colliding key (hash 17) should evict the lowest-priority way (hash 1, depth 1 MOVE_ONLY)
+      assocTT.StoreWithMove(17ULL, 0x3ULL, &f2, 4U, TT_BOUND_EXACT, &mvHA);
+      Check(assocTT.ProbeEntry(1ULL, 0x3ULL) == nullptr &&
+            assocTT.Probe(5ULL, 0x3ULL, 2U, TT_BOUND_EXACT) != nullptr &&
+            assocTT.Probe(9ULL, 0x3ULL, 2U, TT_BOUND_LOWER) != nullptr &&
+            assocTT.Probe(13ULL, 0x3ULL, 3U, TT_BOUND_UPPER) != nullptr &&
+            assocTT.Probe(17ULL, 0x3ULL, 4U, TT_BOUND_EXACT) != nullptr,
+        "Depth-preferred replacement must evict shallow move-only way while preserving deeper bounded entries");
+    }
+
+    // 4. Differential oracle:
+    //    (a) Equivalent-card collapsing + internal move ordering + TT vs uncollapsed baseline
+    //    (b) CONTRACT_TARGET mode (both exact & full Cazenave pruning, shared BridgeDDSLeafCache)
+    //        vs ThresholdFrontToContractTarget(EXACT_TRICKS) across all targets!
+    {
+      dealPBN dlPBN;
+      memset(&dlPBN, 0, sizeof(dlPBN));
+      dlPBN.trump = 0;
+      dlPBN.first = 0;
+      strcpy(dlPBN.remainCards,
+        "N:QJ6.K652.J85.T98 873.J97.AT764.Q4 K5.T83.KQ9.A7652 AT942.AQ4.32.KJ3");
+
+      const char * fullPlay =
+        "CTC4CACJH8H4HKH9D5DAD9D2S7S5S2SQD8D4DQD3H3HAH6H7C3C8CQC2S3SKSAS6HQH5HJHTCKC9D6C5";
+
+      // Test both a full-trick boundary (36 cards = 4 tricks left, declarer-side to move)
+      // and a partial-trick defender-side decision point (34 cards, East to move)!
+      const int prefixes[2] = { 36, 34 };
+      for (int pIdx = 0; pIdx < 2; pIdx++)
+      {
+        playTracePBN play;
+        memset(&play, 0, sizeof(play));
+        play.number = prefixes[pIdx];
+        strncpy(play.cards, fullPlay, static_cast<size_t>(prefixes[pIdx] * 2));
+
+        const vector<PlayHistoryEvent> history =
+          ParsePBNPlayHistory(play, dlPBN.first, dlPBN.trump);
+        const BridgeState baseState = MakeBridgeStateFromPartialInformation(
+          dlPBN, SEAT_WEST, history, 8U, 7U);
+        Check(baseState.possibleWorlds.PopCount() >= 2U,
+          "Phase 3 differential board should expose multiple active worlds");
+
+        BridgeDDSLeafCache sharedLeafCache(1U << 12);
+
+        SearchExecutionContext uncollapsedCtx;
+        uncollapsedCtx.ddsLeafCache = &sharedLeafCache;
+        uncollapsedCtx.bridgeSearch.collapseEquivalentMoves = false;
+        uncollapsedCtx.bridgeSearch.enableMoveOrdering = false;
+
+        SearchExecutionContext optimizedExactCtx;
+        optimizedExactCtx.ddsLeafCache = &sharedLeafCache;
+        optimizedExactCtx.bridgeSearch.collapseEquivalentMoves = true;
+        optimizedExactCtx.bridgeSearch.enableMoveOrdering = true;
+
+        BridgeSearchStats collapsedStats;
+        SetActiveBridgeSearchStats(&collapsedStats);
+        BridgeTranspositionTable exactTT(1U << 12);
+        BridgeTTStats exactTTStats;
+        const ParetoFront exactBaseline = SearchBridgeState(baseState, 2, uncollapsedCtx);
+        const ParetoFront exactOptimized = SearchBridgeStateWithTT(
+          baseState, 2, optimizedExactCtx, &exactTT, &exactTTStats);
+        SetActiveBridgeSearchStats(NULL);
+
+        Check(exactBaseline.ToString() == exactOptimized.ToString() &&
+              fabs(exactBaseline.Mu() - exactOptimized.Mu()) < 1e-12,
+          "Collapsed + move-ordered + 4-way TT exact search must match uncollapsed baseline front bit-for-bit");
+        if (pIdx == 0)
+        {
+          Check(collapsedStats.equivalentMovesCollapsed > 0ULL,
+            "36-card multi-world continuation should collapse equivalent moves at internal nodes");
+        }
+
+        const int remTricks = RemainingTricksInWorld(baseState, baseState.worlds[0]);
+        for (int target = 0; target <= remTricks + 1; target++)
+        {
+          const ParetoFront expectedContractFront =
+            ThresholdFrontToContractTarget(exactBaseline, target);
+
+          BridgeState contractState(baseState);
+          contractState.objective = ALPHA_MU_OBJECTIVE_CONTRACT_TARGET;
+          contractState.contractTargetTricks = target;
+
+          BridgeTranspositionTable contractTT(1U << 12);
+          BridgeTTStats contractTTStats;
+          const ParetoFront contractExact = SearchBridgeStateWithTT(
+            contractState, 2, optimizedExactCtx, &contractTT, &contractTTStats);
+          Check(contractExact.ToString() == expectedContractFront.ToString(),
+            "CONTRACT_TARGET search with shared BridgeDDSLeafCache must match thresholded EXACT_TRICKS front for every target");
+
+          // At a Max-to-move root, full Cazenave pruning (cut-on-win, alpha-cuts, TT bounds)
+          // in binary CONTRACT_TARGET mode is 100% exact at the root!
+          if (SeatSide(contractState.playerToMove) == contractState.maxSide)
+          {
+            SearchExecutionContext prunedContractCtx;
+            EnableDefaultDecisionPointBridgeSearchControls(prunedContractCtx);
+            prunedContractCtx.ddsLeafCache = &sharedLeafCache;
+            BridgeTranspositionTable prunedTT(1U << 12);
+            BridgeTTStats prunedStats;
+            const ParetoFront contractPruned = SearchBridgeStateWithTT(
+              contractState, 2, prunedContractCtx, &prunedTT, &prunedStats);
+            Check(contractPruned.ToString() == expectedContractFront.ToString() &&
+                  fabs(contractPruned.Mu() - expectedContractFront.Mu()) < 1e-12,
+              "Pruned binary CONTRACT_TARGET search at Max root must preserve the exact thresholded Pareto front and mu");
+          }
+        }
+      }
+    }
+
+    // 5. End-to-end SolveAlphaMuDecisionPoint in CONTRACT_TARGET mode
+    //    (automatic declarer & defender target derivation from contractLevel)
+    {
+      playTracePBN play;
+      memset(&play, 0, sizeof(play));
+      play.number = 45;
+      strcpy(play.cards,
+        "CTC4CACJH8H4HKH9D5DAD9D2S7S5S2SQD8D4DQD3H3HAH6H7C3C8CQC2S3SKSAS6HQH5HJHTCKC9D6C5S4SJS8C6DJ");
+
+      AlphaMuDecisionPointRequest declReq;
+      declReq.declarerSeat = SEAT_WEST;
+      declReq.contractLevel = 2; // 2S -> EW needs 8 total tricks, NS needs 6 total tricks
+      declReq.deal.trump = 0;
+      declReq.deal.first = SEAT_NORTH;
+      strcpy(declReq.deal.remainCards,
+        "N:QJ6.K652.J85.T98 873.J97.AT764.Q4 K5.T83.KQ9.A7652 AT942.AQ4.32.KJ3");
+      declReq.playHistory = ParsePBNPlayHistory(play, declReq.deal.first, declReq.deal.trump);
+      declReq.depth = 2;
+      declReq.maxWorlds = 8U;
+      declReq.prefixCards = 32; // After 8 tricks (NS=4, EW=4), West (declarer) needs 8-4 = 4 tricks
+      declReq.samplingSeed = 7U;
+      declReq.objective = ALPHA_MU_OBJECTIVE_CONTRACT_TARGET;
+
+      const AlphaMuSolveResult declRes = SolveAlphaMuDecisionPoint(declReq);
+      Check(declRes.valid &&
+            declRes.decisionOnDeclarerSide &&
+            declRes.objective == ALPHA_MU_OBJECTIVE_CONTRACT_TARGET &&
+            declRes.contractTargetTricks == 4 &&
+            fabs(declRes.chosenMoveMu - 1.0) < 1e-12,
+        "Declarer-side SolveAlphaMuDecisionPoint in CONTRACT_TARGET mode must derive exact remaining contract tricks (4) and find the 100% contract-making line");
+
+      AlphaMuDecisionPointRequest defReq(declReq);
+      defReq.prefixCards = 36; // After 9 tricks: Trick 9 is HQ(W) H5(N) HJ(E) HT(S) -> West wins (EW=5, NS=4)
+      // Check defender-side decision point at prefix=16 (after 4 tricks: NS=3, EW=1, North on lead -> NS needs 6-3 = 3)
+      defReq.prefixCards = 16;
+      defReq.depth = 1;
+      defReq.maxWorlds = 4U;
+      const AlphaMuSolveResult defRes = SolveAlphaMuDecisionPoint(defReq);
+      Check(defRes.valid &&
+            ! defRes.decisionOnDeclarerSide &&
+            defRes.objective == ALPHA_MU_OBJECTIVE_CONTRACT_TARGET &&
+            defRes.contractTargetTricks == 3 &&
+            defRes.chosenMoveMu >= 0.0 && defRes.chosenMoveMu <= 1.0,
+        "Defender-side SolveAlphaMuDecisionPoint in CONTRACT_TARGET mode must derive exact remaining setting tricks (3) and return a valid win probability in [0, 1]");
+
+      // Also verify CLI --objective contract_target flag
+      const string exe = GetAlphaMuExecutablePath();
+      if (! exe.empty())
+      {
+        const string outputPath = "/tmp/alpha_mu_phase3_contract_cli.txt";
+        remove(outputPath.c_str());
+        string command;
+        const char * dyldLibraryPath = getenv("DYLD_LIBRARY_PATH");
+        if (dyldLibraryPath != NULL && *dyldLibraryPath != '\0')
+          command += string("DYLD_LIBRARY_PATH=") + ShellQuote(dyldLibraryPath) + " ";
+        command += ShellQuote(exe) +
+          " decision --deal-pbn " +
+          ShellQuote("N:QJ6.K652.J85.T98 873.J97.AT764.Q4 K5.T83.KQ9.A7652 AT942.AQ4.32.KJ3") +
+          " --leader N --declarer W --contract 2S" +
+          " --play-cards CTC4CACJH8H4HKH9D5DAD9D2S7S5S2SQD8D4DQD3H3HAH6H7C3C8CQC2S3SKSAS6HQH5HJHTCKC9D6C5S4SJS8C6DJ" +
+          " --prefix-cards 32 --depth 2 --max-worlds 8 --seed 7 --objective contract_target" +
+          " > " + ShellQuote(outputPath) + " 2>&1";
+        const int cliStatus = system(command.c_str());
+        const string cliOutput = ReadWholeFile(outputPath);
+        remove(outputPath.c_str());
+        Check(cliStatus == 0 &&
+              cliOutput.find("objective=contract_target target_tricks=4") != string::npos,
+          "decision CLI --objective contract_target must succeed and emit objective and derived target_tricks");
+      }
+    }
   }
 
   void TestIterativeDeepeningDepth3()
@@ -5847,6 +6125,7 @@ namespace alpha_mu
        {"Phase 0 thread-safety and capacity guards OK", &TestPhase0ThreadSafetyAndCapacityGuards},
        {"Phase 1 binary deal, leaf cache, and parallel leaf parity OK", &TestPhase1BinaryDealLeafCacheAndParallelParity},
        {"Phase 2 FastBridgeState, incremental Zobrist, and NEON fronts OK", &TestPhase2FastBridgeStateAndNEONFronts},
+       {"Phase 3 contract-target, card equivalence, and pruning OK", &TestPhase3ContractTargetEquivalenceAndPruning},
        {"bridge DDS endgame oracle OK", &TestBridgeDDSOracleEndgames},
        {"iterative deepening depth-3 OK", &TestIterativeDeepeningDepth3},
          {"malformed PBN loading rejection OK", &TestLoadPBNBoardRecordRejectsMalformedDeal},

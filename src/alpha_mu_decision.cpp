@@ -440,13 +440,49 @@ namespace alpha_mu
       ComputeHistoryDerivedConstructionStats(spec, information);
 
     DecisionWorldPipelineResult decisionWorldPipeline;
-    const BridgeState state = MakeBridgeStateFromInformationState(
+    BridgeState state = MakeBridgeStateFromInformationState(
       request.deal, request.declarerSeat, history, information,
       &result.worldGenerationStats, &decisionWorldPipeline);
     PopulateDecisionWorldExplanation(result, decisionWorldPipeline);
     result.playerToMove = state.playerToMove;
     result.decisionOnDeclarerSide =
       (SeatSide(state.playerToMove) == SeatSide(request.declarerSeat));
+    result.objective = request.objective;
+    if (request.objective == ALPHA_MU_OBJECTIVE_CONTRACT_TARGET)
+    {
+      int effectiveTargetTricks = request.contractTargetTricks;
+      if (effectiveTargetTricks < 0)
+      {
+        Check(request.contractLevel >= 1 && request.contractLevel <= 7,
+          "contract_target objective requires either contractTargetTricks >= 0 or contractLevel in [1..7]");
+        int priorDeclarerTricks = 0;
+        int priorDefenderTricks = 0;
+        const unsigned completedTricks =
+          static_cast<unsigned>(history.size()) / 4U;
+        for (unsigned t = 0U; t < completedTricks; t++)
+        {
+          vector<BridgeMove> trick(4);
+          for (unsigned k = 0U; k < 4U; k++)
+            trick[k] = history[t * 4U + k].move;
+          const unsigned winIdx = WinningCardIndex(
+            trick, trick[0].suit, result.contractTrumpSuit);
+          const int winSeat = history[t * 4U + winIdx].player;
+          if (SeatSide(winSeat) == SeatSide(request.declarerSeat))
+            priorDeclarerTricks++;
+          else
+            priorDefenderTricks++;
+        }
+        const int declarerNeededTotal = request.contractLevel + 6;
+        const int defenderNeededTotal = 8 - request.contractLevel;
+        effectiveTargetTricks = max(0,
+          result.decisionOnDeclarerSide ?
+            (declarerNeededTotal - priorDeclarerTricks) :
+            (defenderNeededTotal - priorDefenderTricks));
+      }
+      state.objective = ALPHA_MU_OBJECTIVE_CONTRACT_TARGET;
+      state.contractTargetTricks = effectiveTargetTricks;
+      result.contractTargetTricks = effectiveTargetTricks;
+    }
     if (result.hasActualPlayedMove)
     {
       Check(result.actualPlayedBy == state.playerToMove,

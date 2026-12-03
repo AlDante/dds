@@ -16,20 +16,25 @@ OutcomeVector MakeBinaryOutcome(
     const string& text)
   {
     const unsigned n = static_cast<unsigned>(text.size());
-    OutcomeVector vec(n);
+    std::uint64_t validBits = 0ULL;
+    std::uint64_t winBits = 0ULL;
     for (unsigned i = 0; i < n; i++)
     {
-      if (text[i] == '0' || text[i] == '1')
+      if (text[i] == '0')
       {
-        vec.valid.bits |= (1ULL << i);
-        vec.values[i] = text[i] - '0';
+        validBits |= (1ULL << i);
+      }
+      else if (text[i] == '1')
+      {
+        validBits |= (1ULL << i);
+        winBits |= (1ULL << i);
       }
       else if (text[i] == 'x' || text[i] == 'X' || text[i] == '?')
         continue;
       else
         throw runtime_error("MakeBinaryOutcome expects only 0/1/x text");
     }
-    return vec;
+    return OutcomeVector::MakeBinary(n, validBits, winBits);
   }
 void AddChild(
     ToyNode& parent,
@@ -102,6 +107,38 @@ ParetoFront MakeSingleWorldFront(
     vec.values[world] = value;
     front.Insert(vec);
     return front;
+  }
+ParetoFront MakeSingleWorldBinaryFront(
+    const unsigned worldCount,
+    const unsigned world,
+    const int winBit)
+  {
+    ParetoFront front(worldCount);
+    const std::uint64_t bit = (1ULL << world);
+    front.Insert(OutcomeVector::MakeBinary(
+      worldCount, bit, (winBit > 0 ? bit : 0ULL)));
+    return front;
+  }
+ParetoFront ThresholdFrontToContractTarget(
+    const ParetoFront& exactFront,
+    const int targetTricks)
+  {
+    ParetoFront projected(exactFront.worldCount);
+    for (const auto& vec : exactFront.vectors)
+    {
+      std::uint64_t winBits = 0ULL;
+      std::uint64_t m = vec.valid.bits;
+      while (m != 0ULL)
+      {
+        const unsigned w = static_cast<unsigned>(__builtin_ctzll(m));
+        m &= (m - 1ULL);
+        if (vec.values[w] >= targetTricks)
+          winBits |= (1ULL << w);
+      }
+      projected.Insert(OutcomeVector::MakeBinary(
+        exactFront.worldCount, vec.valid.bits, winBits));
+    }
+    return projected;
   }
 unsigned SoleWorldIndex(const WorldMask& mask)
   {

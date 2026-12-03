@@ -159,6 +159,23 @@ namespace
 	  "decision policy should be one of mu or weighted");
 	return ALPHA_MU_DECISION_POLICY_MU;
   }
+  AlphaMuObjective ParseObjectiveToken(const string& text)
+  {
+	const string upper = Uppercase(text);
+	if (upper == "EXACT_TRICKS" || upper == "EXACT-TRICKS" ||
+	    upper == "EXACT" || upper == "TRICKS")
+	{
+	  return ALPHA_MU_OBJECTIVE_EXACT_TRICKS;
+	}
+	if (upper == "CONTRACT_TARGET" || upper == "CONTRACT-TARGET" ||
+	    upper == "CONTRACT" || upper == "TARGET")
+	{
+	  return ALPHA_MU_OBJECTIVE_CONTRACT_TARGET;
+	}
+	Check(false,
+	  "objective should be exact_tricks (or tricks) or contract_target (or contract)");
+	return ALPHA_MU_OBJECTIVE_EXACT_TRICKS;
+  }
   int ParseHandTypeToken(const string& text)
   {
 	const string upper = Uppercase(text);
@@ -396,6 +413,8 @@ int main(int argc, char ** argv)
 	  double timeBudget = 0.0;
 	  int prefixCards = -1;
 	  unsigned samplingSeed = 42U;
+	  AlphaMuObjective objective = ALPHA_MU_OBJECTIVE_EXACT_TRICKS;
+	  int contractTargetTricks = -1;
 	  for (int a = 4; a < argc - 1; a++)
 	  {
 		const string flag(argv[a]);
@@ -416,6 +435,16 @@ int main(int argc, char ** argv)
 			"solve seed should be a non-negative integer");
 		  samplingSeed = static_cast<unsigned>(parsedSeed);
 		}
+		else if (flag == "--objective")
+		{
+		  objective = ParseObjectiveToken(argv[a + 1]);
+		}
+		else if (flag == "--target")
+		{
+		  Check(TryParseIntArgument(argv[a + 1], contractTargetTricks) &&
+			  contractTargetTricks >= 0,
+			"solve target should be a non-negative integer");
+		}
 	  }
 
 	  HandFileData data;
@@ -427,12 +456,23 @@ int main(int argc, char ** argv)
 	  const dealPBN& deal = data.dealList[idx];
 	  const playTracePBN& play = data.playList[idx];
 
-	  // Determine declarer: the player before the opening leader
-	  const int declarerSeat = (deal.first + 3) % 4;
+         // Determine declarer: the player before the opening leader
+         const int declarerSeat = (deal.first + 3) % 4;
+         ValidateFullDealPBN(deal, "solve input deal");
 
-	  const AlphaMuSolveResult result = SolveAlphaMu(
-		deal, declarerSeat, play, depth,
-		static_cast<unsigned>(maxWorlds), timeBudget, prefixCards, samplingSeed);
+         AlphaMuDecisionPointRequest request;
+	  request.deal = deal;
+	  request.declarerSeat = declarerSeat;
+	  request.playHistory = ParsePBNPlayHistory(play, deal.first,
+		(deal.trump == 4 ? -1 : deal.trump));
+	  request.depth = depth;
+	  request.maxWorlds = static_cast<unsigned>(maxWorlds);
+	  request.timeBudgetSeconds = timeBudget;
+	  request.prefixCards = prefixCards;
+	  request.samplingSeed = samplingSeed;
+	  request.objective = objective;
+	  request.contractTargetTricks = contractTargetTricks;
+	  const AlphaMuSolveResult result = SolveAlphaMuDecisionPoint(request);
 
 	  ReportAlphaMuSolveResult(result);
 	  PrintAlphaMuStatus("alpha-mu solve OK");
@@ -520,6 +560,14 @@ int main(int argc, char ** argv)
 		}
 		else if (flag == "--decision-policy")
 		  request.decisionPolicy = ParseDecisionPolicyToken(value);
+		else if (flag == "--objective")
+		  request.objective = ParseObjectiveToken(value);
+		else if (flag == "--target")
+		{
+		  Check(TryParseIntArgument(value.c_str(), request.contractTargetTricks) &&
+			  request.contractTargetTricks >= 0,
+			"decision target should be a non-negative integer");
+		}
 		else if (flag == "--constraint")
 		  request.informationOverrides.biddingConstraints.push_back(
 			ParseConstraintToken(value));

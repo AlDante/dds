@@ -255,7 +255,13 @@ architecture because it summarizes the compiled threading and memory setup.
 
 - `CompactWorld`, `FastBridgeState` (`src/alpha_mu_bridge.cpp`)
   - Zero-heap internal search state using 32-byte `uint16_t suit[4][4]`
-    bitboards per world and incremental O(1) Zobrist hashing.
+    bitboards per world, `AlphaMuObjective` / `contractTargetTricks`, and
+    incremental O(1) Zobrist hashing.
+
+- `BridgeTTEntry`, `BridgeTTBucket`, `BridgeTranspositionTable`
+  - 128-byte cache-line-aligned 4-way set-associative transposition table
+    (`4 × 32`-byte ways) storing `hash`, `worldMaskBits`, `depth`,
+    `TTBoundType` (`EXACT`, `LOWER`, `UPPER`, `MOVE_ONLY`), and `bestMove`.
 
 - `BridgeChild`
   - One legal child move plus its successor state.
