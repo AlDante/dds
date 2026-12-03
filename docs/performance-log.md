@@ -12,6 +12,45 @@ _Entries that include a `Timing stabilization` section use warmup runs plus adap
 
 _If an entry includes `Graph outliers`, those workload values remain recorded below but are shown as hollow X markers and excluded from the corresponding trend line in the graph._
 
+## 2026-12-03 — Alpha-Mu M1 Max Phase 4 (256-shard `os_unfair_lock` TT, Young Brothers Wait parallel root search, shared root Pareto-front alpha-cuts, unified P-core worker pool & 32 GB RAM tuning)
+
+- Captured artifacts:
+  - `test/build/full_alpha_mu_runs/20261203-113406/summary.md`
+  - `test/build/full_alpha_mu_runs/20261203-113406/summary.json`
+- Platform: Apple M1 Max macOS host (`8` P-cores + `2` E-cores, `32 GB` unified RAM), `arm64`, Apple clang, C++17 (`-O3 -flto -mcpu=apple-m1`)
+- Changes implemented and verified:
+  - **256-Shard Cache-Line-Aligned `BridgeTranspositionTable` (`src/alpha_mu_core.h`, `src/alpha_mu_core.cpp`):** Partitioned into `256` `alignas(128)` shards protected by macOS `os_unfair_lock` (`AlphaMuSpinLock`) with per-shard deque front pools (zero pointer/reference invalidation on concurrent `StoreWithMove` / `ProbeCopy`), Mach `vm_allocate` zero-fill-on-demand bucket backing (`128 MB` default = `4,194,304` 4-way slots, runtime-configurable via `ALPHA_MU_TT_MB`), O(shards) generation-counter `Clear()`, and reusable pooled TT leasing in `SolveAlphaMuDecisionPoint`.
+  - **Young Brothers Wait Concept (YBWC) Parallel Root Search (`AnalyzeBridgeRootImpl`, `src/alpha_mu_bridge.cpp`):** Collapses root rank-equivalent moves across all active worlds, searches the Elder Brother move first using all available P-cores on DDS leaves to establish a strong incumbent `ParetoFront` and warm the TT/leaf cache, and then dispatches remaining unique root moves across M1 Max P-cores (`dispatch_apply` with `QOS_CLASS_USER_INITIATED`) for deep/narrow trees while keeping shallow wide-world (`depth <= 2`, `>= 16` worlds) roots on 8-core `worldIndex % 8` leaf affinity.
+  - **Shared Incumbent Root Bound & Tie-Break-Aware Strict Dominance (`SharedRootFrontBound`, `ParetoFront::StrictlyDominatesFront`):** Shares the incumbent root `ParetoFront` across sibling root searches so young brothers trigger sound early/deep alpha-cuts at internal Min nodes (completing pruned worlds with local optimistic bounds so ancestor `MinWith` never mistakes pruned worlds for impossible worlds, and requiring strict dominance whenever a candidate move precedes the incumbent move under `BridgeMoveLess`).
+  - **Unified Non-Oversubscribing P-Core Worker Pool (`AlphaMuWorkerPool`):** Coordinates a single global worker budget (`request.maxWorkers` / `--workers`, defaulting to `8` M1 Max P-cores) across root workers, proportional idle-slot leaf helpers, and parallel omniscient actual-world DDS comparison, guaranteeing exclusive DDS `thrId` ownership per active thread.
+- Verification gates:
+  - `make check` and full 98-test `./build/alpha_mu` + `bridge_dds` suites: PASS (`mismatches=0`)
+  - Sanitizers (`asan-check`, `ubsan-check`, `tsan-check` + full `alpha_mu` suite and 8-worker YBWC `solve` under ASan, UBSan, and TSan): PASS (0 errors, 0 data races)
+  - Deterministic parity across `1, 2, 4, 8, 10` workers: exact `chosenMove` and `rootFront` match verified across all worker counts in both `EXACT_TRICKS` and `CONTRACT_TARGET` modes.
+
+### Frozen Full Alpha-Mu Benchmark & Contract-Target Mode (`5` repeats)
+
+| Case | Baseline (`ccf40d3`) (s) | Phase 3 (`c09d8c9`) (s) | Phase 4 median (s) | Min (s) | Speedup vs Baseline | Median search (s) | Median DDS leaves (s) | Nodes | DDS leaf calls |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `play_board1_depth2_w32` (`exact_tricks`) | `0.051803` | `0.013184` | **`0.009231`** | **`0.008263`** | **5.61x** | **`0.008765`** | `0.000000` | `44` | `0` |
+| `play_board3_depth2_w32` (`exact_tricks`) | `22.392190` | `3.293814` | **`0.858459`** | **`0.832349`** | **26.08x** (search **68.9x**) | **`0.246974`** | **`0.220458`** | **`2,625`** (−93.7%) | **`6,237`** (−93.5%) |
+| `play_board3_depth2_w32` (`contract_target=9`) | `22.392190` | `1.691593` | **`0.756737`** | **`0.735509`** | **29.59x** (search **113.6x**) | **`0.149762`** | **`0.130133`** | **`1,748`** (−95.8%) | **`2,491`** (−97.4%) |
+
+### Worker-Scaling & Deep-Tree Benchmark (`alpha_mu_play.txt` Board 3, `32` worlds, `184,756` raw worlds)
+
+| Depth | Objective | Pre-Phase-4 8-core search (s) | `w=1` search (s) | `w=2` search (s) | `w=4` search (s) | `w=8` search (s) | `w=10` search (s) | Chosen move & `rootFront` across `w=1..10` |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| 2 | `exact_tricks` | `2.091` | `0.678` | `0.387` | `0.253` | **`0.246`** | `0.207` | `spades 6`, `1` vector (`mu=9.0000`) |
+| 3 | `exact_tricks` | `7.631` | `0.774` | `0.430` | **`0.280`** | **`0.297`** (**25.7x** vs Phase 3) | `0.292` | `spades 6`, `1` vector (`mu=9.0000`) |
+| 3 | `contract_target=9` | — | `1.315` | `0.686` | `0.576` | **`0.475`** | `0.548` | `spades 6`, `1` vector (`mu=1.0000`) |
+| 4 | `exact_tricks` | — | `0.944` | `0.626` | `0.481` | **`0.479`** | `0.478` | `spades 6`, `1` vector (`mu=9.0000`) |
+
+- Multi-depth scaling on `alpha_mu_play.txt` Board 1 (`28`-card prefix, `8` worlds, `contract_target=3`): Depth 2 `0.029 s` (vs `0.077 s` Phase 3), Depth 3 `0.021 s` (vs `0.144 s` Phase 3), Depth 4 `0.023 s` (vs `0.182 s` Phase 3), identical `Chosen move: spades 3` (`mu=1.0000`) across `w=1, 2, 4, 8, 10`.
+- Memory-sizing sweep on M1 Max (`8` workers, `play_board3` depth 3 `w32`):
+  - **DDS `TransTableL` (`DDS_THREADMEM_LARGE_DEF_MB` / `MAX_MB`):** `320/480 MB` (`0.369 s` median search) outperformed `480/640 MB` (`0.385 s`), `640/800 MB` (`0.461 s`), and `1024/1280 MB` (`0.384 s` with cold-page variance), confirming `320/480 MB` per worker (`3.84 GB` max across 8 P-cores) as the M1 Max sweet spot.
+  - **Alpha-Mu TT (`ALPHA_MU_TT_MB`):** Increasing default capacity from `32 MB` (`211` collisions on d3 w32; `52,269` pre-Phase-4) to `128 MB` (`4,194,304` 4-way slots via `vm_allocate` demand paging) reduced d3 collisions to `53` (`6` on d2) with zero cold-allocation penalty (`256 MB`: `25` collisions; `512 MB`: `13` collisions).
+- Board-parallel exact benchmark (`make perf-bench`, `hands/list9.txt` depth 2, 8 board workers): `0.013577 s` total (`mismatches=0`).
+
 ## 2026-12-03 — Alpha-Mu M1 Max Phase 3 (Contract-target zero-window DDS + binary bitmask fronts, equivalent-card collapsing, internal move ordering & 4-way 128-byte-aligned TT bounds)
 
 - Captured artifacts:

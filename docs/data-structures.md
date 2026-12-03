@@ -239,10 +239,12 @@ architecture because it summarizes the compiled threading and memory setup.
   - Counters for front operations, cuts, TT reuse, DDS leaf calls, and other
     optimization behavior.
 
-- `SearchExecutionContext`
-  - Explicit execution-mode bundle for DDS thread id, parallel leaf worker
-    budget (`leafWorkers`), `BridgeDDSLeafCache` pointer, benchmark reporting,
-    and bridge-search controls.
+- `SearchExecutionContext`, `AlphaMuWorkerPool`, `SharedRootFrontBound`
+  - Explicit execution-mode bundle for DDS thread id, unified P-core worker
+    budget (`rootWorkers` / `leafWorkers` coordinated via non-oversubscribing
+    `AlphaMuWorkerPool` slot bitmasks), `BridgeDDSLeafCache` pointer, shared
+    YBWC root-front alpha-cut bound, benchmark reporting, and bridge-search
+    controls.
 
 ### Bridge state and reporting structures
 
@@ -259,9 +261,12 @@ architecture because it summarizes the compiled threading and memory setup.
     incremental O(1) Zobrist hashing.
 
 - `BridgeTTEntry`, `BridgeTTBucket`, `BridgeTranspositionTable`
-  - 128-byte cache-line-aligned 4-way set-associative transposition table
-    (`4 × 32`-byte ways) storing `hash`, `worldMaskBits`, `depth`,
-    `TTBoundType` (`EXACT`, `LOWER`, `UPPER`, `MOVE_ONLY`), and `bestMove`.
+  - Thread-safe 256-shard, 128-byte cache-line-aligned 4-way set-associative
+    transposition table (`4 × 32`-byte ways, `os_unfair_lock` per shard,
+    per-shard deque front pools, `128 MB` demand-paged default via
+    `ALPHA_MU_TT_MB`, generation-counter `Clear()`) storing `hash`,
+    `worldMaskBits`, `depth`, `TTBoundType` (`EXACT`, `LOWER`, `UPPER`,
+    `MOVE_ONLY`), and `bestMove`.
 
 - `BridgeChild`
   - One legal child move plus its successor state.

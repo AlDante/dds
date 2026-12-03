@@ -82,17 +82,28 @@ the payoff `objective` (`ALPHA_MU_OBJECTIVE_EXACT_TRICKS` or
 
 ### `BridgeTranspositionTable`
 
-A 4-way set-associative transposition table structured as 128-byte Apple Silicon
-cache-line-aligned `BridgeTTBucket` buckets (`4 × 32`-byte `BridgeTTEntry` ways),
-keyed by `(hash, worldMaskBits)` (including `contractTargetTricks` in Zobrist
-hashing when in `CONTRACT_TARGET` mode) with `depth`, `TTBoundType` (`TT_BOUND_EXACT`,
-`TT_BOUND_LOWER`, `TT_BOUND_UPPER`, `TT_BOUND_MOVE_ONLY`), and `bestMove`.
+A thread-safe, 256-shard, 4-way set-associative transposition table structured as
+128-byte Apple Silicon cache-line-aligned `BridgeTTBucket` buckets (`4 × 32`-byte
+`BridgeTTEntry` ways, `128 MB` default via `ALPHA_MU_TT_MB`), keyed by
+`(hash, worldMaskBits)` (including `contractTargetTricks` in Zobrist hashing when
+in `CONTRACT_TARGET` mode) with `depth`, `generation`, `TTBoundType`
+(`TT_BOUND_EXACT`, `TT_BOUND_LOWER`, `TT_BOUND_UPPER`, `TT_BOUND_MOVE_ONLY`), and
+`bestMove`. Each shard owns an `alignas(128)` `AlphaMuSpinLock` (`os_unfair_lock`
+on macOS) and a `std::deque<ParetoFront>` pool, so concurrent `ProbeCopy` and
+`StoreWithMove` calls copy payloads by value under the shard lock with zero
+reference invalidation.
 
 **Invariant**: `TT_BOUND_EXACT` entries are stored only when all children were
 evaluated without non-exact cuts; `TT_BOUND_LOWER` (from Max cut-on-win on an
 exact winning child) and `TT_BOUND_UPPER` (from Min alpha-cut on upper-sound
 children with full active-world validity) are reused only when depth matches,
 `enableAncestorCuts` is active, and the bound proves a cut under the current
+context. Under YBWC parallel root search (`SharedRootFrontBound`), a young-brother
+candidate move preceding the incumbent best move under `BridgeMoveLess` requires
+`StrictlyDominatesFront` (rather than weak `DominatesFront`) to prune, preserving
+deterministic tie-breaking, and Min nodes cutting against `SharedRootFrontBound`
+materialize local optimistic values across all reachable `usefulWorlds` so
+ancestor `MinWith` backups never mistake pruned worlds for impossible worlds.
 ancestor context. `TT_BOUND_MOVE_ONLY` entries supply internal move ordering
 across iterative deepening without returning a cached front.
 

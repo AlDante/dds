@@ -366,6 +366,229 @@ namespace alpha_mu
       RemainingTricksInWorld(state, state.worlds[worldIndex]) >= 3;
   }
 
+  class AlphaMuWorkerPool
+  {
+  public:
+    AlphaMuWorkerPool(
+      const int baseThreadId,
+      const unsigned totalSlots) :
+      baseThreadId_(max(0, baseThreadId)),
+      totalSlots_(min(max(1U, totalSlots), 64U)),
+      freeMask_(totalSlots_ >= 64U ? ~0ULL : ((1ULL << totalSlots_) - 1ULL)),
+      activeRootWorkers_(0U)
+    {
+    }
+
+    AlphaMuWorkerPool(const AlphaMuWorkerPool&) = delete;
+    AlphaMuWorkerPool& operator=(const AlphaMuWorkerPool&) = delete;
+
+    int BaseThreadId() const { return baseThreadId_; }
+    unsigned TotalSlots() const { return totalSlots_; }
+
+    void NoteRootWorkersActive(const unsigned count)
+    {
+      activeRootWorkers_.store(count, std::memory_order_relaxed);
+    }
+
+    void NoteRootWorkerFinished()
+    {
+      const unsigned prev =
+        activeRootWorkers_.load(std::memory_order_relaxed);
+      if (prev > 0U)
+        activeRootWorkers_.fetch_sub(1U, std::memory_order_relaxed);
+    }
+
+    bool HasFreeSlotsRelaxed() const
+    {
+      return freeMask_.load(std::memory_order_relaxed) != 0ULL;
+    }
+
+    int AcquirePrimarySlot(std::uint64_t& claimedMaskOut)
+    {
+      std::uint64_t cur = freeMask_.load(std::memory_order_relaxed);
+      while (cur != 0ULL)
+      {
+        const unsigned slot = static_cast<unsigned>(__builtin_ctzll(cur));
+        const std::uint64_t bit = (1ULL << slot);
+        if (freeMask_.compare_exchange_weak(
+              cur,
+              cur & ~bit,
+              std::memory_order_acquire,
+              std::memory_order_relaxed))
+        {
+          claimedMaskOut = bit;
+          return baseThreadId_ + static_cast<int>(slot);
+        }
+      }
+      claimedMaskOut = 0ULL;
+      return -1;
+    }
+
+    std::uint64_t TryAcquireExtraSlots(const unsigned maxExtra)
+    {
+      if (maxExtra == 0U)
+        return 0ULL;
+
+      std::uint64_t cur = freeMask_.load(std::memory_order_relaxed);
+      while (cur != 0ULL)
+      {
+        const unsigned freeCount =
+          static_cast<unsigned>(__builtin_popcountll(cur));
+        const unsigned activeRoot = max(
+          1U, activeRootWorkers_.load(std::memory_order_relaxed));
+        const unsigned fairShare =
+          (freeCount + activeRoot - 1U) / activeRoot;
+        const unsigned limit = min(maxExtra, max(1U, fairShare));
+
+        std::uint64_t take = 0ULL;
+        std::uint64_t scan = cur;
+        unsigned count = 0U;
+        while (scan != 0ULL && count < limit)
+        {
+          const std::uint64_t lowBit = scan & (~scan + 1ULL);
+          take |= lowBit;
+          scan ^= lowBit;
+          count++;
+        }
+        if (freeMask_.compare_exchange_weak(
+              cur,
+              cur & ~take,
+              std::memory_order_acquire,
+              std::memory_order_relaxed))
+        {
+          return take;
+        }
+      }
+      return 0ULL;
+    }
+
+    void ReleaseSlots(const std::uint64_t mask)
+    {
+      if (mask != 0ULL)
+        freeMask_.fetch_or(mask, std::memory_order_release);
+    }
+
+  private:
+    int baseThreadId_;
+    unsigned totalSlots_;
+    alignas(128) std::atomic<std::uint64_t> freeMask_;
+    std::atomic<unsigned> activeRootWorkers_;
+  };
+
+  struct ScopedWorkerPoolSlots
+  {
+    AlphaMuWorkerPool * pool;
+    std::uint64_t mask;
+
+    ScopedWorkerPoolSlots(
+      AlphaMuWorkerPool * const poolArg,
+      const std::uint64_t maskArg) :
+      pool(poolArg),
+      mask(maskArg)
+    {
+    }
+
+    ScopedWorkerPoolSlots(const ScopedWorkerPoolSlots&) = delete;
+    ScopedWorkerPoolSlots& operator=(const ScopedWorkerPoolSlots&) = delete;
+
+    void ReleaseNow()
+    {
+      if (pool != nullptr && mask != 0ULL)
+      {
+        pool->ReleaseSlots(mask);
+        mask = 0ULL;
+      }
+    }
+
+    ~ScopedWorkerPoolSlots()
+    {
+      ReleaseNow();
+    }
+  };
+
+  class SharedRootFrontBound
+  {
+  public:
+    explicit SharedRootFrontBound(const unsigned worldCount) :
+      lock_(),
+      initialized_(false),
+      incumbentFront_(worldCount),
+      bestMove_(),
+      bestMu_(-1.0e30),
+      hasBestMove_(false),
+      anyCutTriggered_(false)
+    {
+    }
+
+    SharedRootFrontBound(const SharedRootFrontBound&) = delete;
+    SharedRootFrontBound& operator=(const SharedRootFrontBound&) = delete;
+
+    void MergeCompletedChild(
+      const BridgeMove& move,
+      const ParetoFront& front)
+    {
+      if (front.vectors.empty())
+        return;
+
+      const double mu = front.Mu();
+      std::lock_guard<AlphaMuSpinLock> guard(lock_);
+      incumbentFront_ = ParetoFront::MaxMerge(incumbentFront_, front);
+      if (! hasBestMove_ || mu > bestMu_ ||
+          (mu == bestMu_ && BridgeMoveLess(move, bestMove_)))
+      {
+        bestMove_ = move;
+        bestMu_ = mu;
+        hasBestMove_ = true;
+      }
+      initialized_.store(true, std::memory_order_release);
+    }
+
+    bool DominatesCandidateOptimisticFront(
+      const ParetoFront& optimisticFront,
+      const BridgeMove& rootMove,
+      const bool hasRootMove)
+    {
+      if (! initialized_.load(std::memory_order_acquire))
+        return false;
+
+      ParetoFront snapFront(optimisticFront.worldCount);
+      BridgeMove snapMove;
+      bool snapHasMove = false;
+      {
+        std::lock_guard<AlphaMuSpinLock> guard(lock_);
+        snapFront = incumbentFront_;
+        snapMove = bestMove_;
+        snapHasMove = hasBestMove_;
+      }
+
+      if (snapFront.vectors.empty())
+        return false;
+
+      const bool requireStrict =
+        hasRootMove && snapHasMove && BridgeMoveLess(rootMove, snapMove);
+      const bool dominated = (requireStrict ?
+        snapFront.StrictlyDominatesFront(optimisticFront) :
+        snapFront.DominatesFront(optimisticFront));
+      if (dominated)
+        anyCutTriggered_.store(true, std::memory_order_relaxed);
+      return dominated;
+    }
+
+    bool AnyCutTriggered() const
+    {
+      return anyCutTriggered_.load(std::memory_order_relaxed);
+    }
+
+  private:
+    alignas(128) mutable AlphaMuSpinLock lock_;
+    std::atomic<bool> initialized_;
+    ParetoFront incumbentFront_;
+    BridgeMove bestMove_;
+    double bestMu_;
+    bool hasBestMove_;
+    std::atomic<bool> anyCutTriggered_;
+  };
+
   namespace
   {
     inline std::uint64_t SplitMix64(std::uint64_t x)
@@ -399,6 +622,7 @@ namespace alpha_mu
       const unsigned * const preferredWorlds,
       const int baseThreadId,
       const unsigned workerCount,
+      const int * const explicitThreadIds,
       vector<int>& uniqueBestScores,
       vector<int>& uniqueRets)
     {
@@ -408,11 +632,13 @@ namespace alpha_mu
 
       if (workerCount <= 1U || taskCount == 1U)
       {
+        const int singleThrId =
+          (explicitThreadIds != nullptr ? explicitThreadIds[0] : baseThreadId);
         for (size_t u = 0; u < taskCount; u++)
         {
           const int tgt = (ddsTargets != nullptr ? ddsTargets[u] : -1);
           uniqueBestScores[u] = EvalDDSBatchTask(
-            uniqueDeals[u], tgt, baseThreadId, uniqueRets[u]);
+            uniqueDeals[u], tgt, singleThrId, uniqueRets[u]);
         }
         return;
       }
@@ -451,6 +677,7 @@ namespace alpha_mu
 #if defined(__APPLE__) && defined(DDS_THREADS_GCD)
       const deal * const dealsPtr = uniqueDeals.data();
       const int * const targetsPtr = ddsTargets;
+      const int * const thrIdsPtr = explicitThreadIds;
       int * const scoresPtr = uniqueBestScores.data();
       int * const retsPtr = uniqueRets.data();
       const size_t (* const bucketTasksPtr)[64] = bucketTasks;
@@ -461,7 +688,8 @@ namespace alpha_mu
         ^(size_t w)
       {
         (void) pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
-        const int thrId = baseThreadId + static_cast<int>(w);
+        const int thrId =
+          (thrIdsPtr != nullptr ? thrIdsPtr[w] : (baseThreadId + static_cast<int>(w)));
         if (useAffinityBuckets)
         {
           const size_t cnt = bucketSizesPtr[w];
@@ -490,7 +718,8 @@ namespace alpha_mu
       {
         pool.emplace_back([&, w]()
         {
-          const int thrId = baseThreadId + static_cast<int>(w);
+          const int thrId =
+            (explicitThreadIds != nullptr ? explicitThreadIds[w] : (baseThreadId + static_cast<int>(w)));
           if (useAffinityBuckets)
           {
             const size_t cnt = bucketSizes[w];
@@ -518,6 +747,70 @@ namespace alpha_mu
       for (size_t w = 0; w < pool.size(); w++)
         pool[w].join();
 #endif
+    }
+
+    void ExecutePoolAwareLeafBatch(
+      const vector<deal>& uniqueDeals,
+      const int * const ddsTargets,
+      const unsigned * const preferredWorlds,
+      const int maxMissTricks,
+      const SearchExecutionContext& context,
+      vector<int>& uniqueScores,
+      vector<int>& uniqueRets)
+    {
+      if (uniqueDeals.empty())
+        return;
+
+      if (context.workerPool != nullptr)
+      {
+        int slotThreadIds[64];
+        slotThreadIds[0] = max(0, context.ddsThreadId);
+        unsigned claimedCount = 1U;
+        std::uint64_t extraMask = 0ULL;
+        if (maxMissTricks >= 3 &&
+            uniqueDeals.size() > 1U &&
+            context.workerPool->HasFreeSlotsRelaxed())
+        {
+          const unsigned maxExtra = static_cast<unsigned>(
+            min(uniqueDeals.size() - 1U, static_cast<size_t>(63U)));
+          extraMask = context.workerPool->TryAcquireExtraSlots(maxExtra);
+          std::uint64_t scan = extraMask;
+          while (scan != 0ULL && claimedCount < 64U)
+          {
+            const unsigned s = static_cast<unsigned>(__builtin_ctzll(scan));
+            scan &= (scan - 1ULL);
+            slotThreadIds[claimedCount++] =
+              context.workerPool->BaseThreadId() + static_cast<int>(s);
+          }
+          if (claimedCount > 1U)
+            sort(slotThreadIds, slotThreadIds + claimedCount);
+        }
+
+        ScopedWorkerPoolSlots extraGuard(context.workerPool, extraMask);
+        RunLeafSolveBatch(
+          uniqueDeals,
+          ddsTargets,
+          preferredWorlds,
+          slotThreadIds[0],
+          claimedCount,
+          slotThreadIds,
+          uniqueScores,
+          uniqueRets);
+        return;
+      }
+
+      const unsigned effectiveWorkers =
+        (context.leafWorkers > 1 && maxMissTricks >= 3 ?
+          static_cast<unsigned>(context.leafWorkers) : 1U);
+      RunLeafSolveBatch(
+        uniqueDeals,
+        ddsTargets,
+        preferredWorlds,
+        max(0, context.ddsThreadId),
+        effectiveWorkers,
+        nullptr,
+        uniqueScores,
+        uniqueRets);
     }
   }
 
@@ -588,7 +881,7 @@ namespace alpha_mu
     int& bestScore)
   {
     const unsigned idx = static_cast<unsigned>(hash) & bucketMask;
-    std::lock_guard<std::mutex> lock(stripes[idx & (kStripeCount - 1U)].mtx);
+    std::lock_guard<AlphaMuSpinLock> lock(stripes[idx & (kStripeCount - 1U)].mtx);
     const Bucket& bucket = buckets[idx];
     for (unsigned way = 0; way < 2U; way++)
     {
@@ -609,7 +902,7 @@ namespace alpha_mu
     const int bestScore)
   {
     const unsigned idx = static_cast<unsigned>(hash) & bucketMask;
-    std::lock_guard<std::mutex> lock(stripes[idx & (kStripeCount - 1U)].mtx);
+    std::lock_guard<AlphaMuSpinLock> lock(stripes[idx & (kStripeCount - 1U)].mtx);
     Bucket& bucket = buckets[idx];
     for (unsigned way = 0; way < 2U; way++)
     {
@@ -1678,17 +1971,14 @@ namespace alpha_mu
 
       if (! uniqueDeals.empty())
       {
-        const unsigned effectiveWorkers =
-          (context.leafWorkers > 1 && maxMissTricks >= 3 ?
-            static_cast<unsigned>(context.leafWorkers) : 1U);
         vector<int> uniqueScores(uniqueDeals.size(), 0);
         vector<int> uniqueRets(uniqueDeals.size(), RETURN_NO_FAULT);
 
         chrono::steady_clock::time_point ddsStart;
         if (context.benchmarkProgress != NULL)
           ddsStart = chrono::steady_clock::now();
-        RunLeafSolveBatch(uniqueDeals, uniqueTargets, uniquePreferredWorlds,
-          max(0, context.ddsThreadId), effectiveWorkers,
+        ExecutePoolAwareLeafBatch(uniqueDeals, uniqueTargets,
+          uniquePreferredWorlds, maxMissTricks, context,
           uniqueScores, uniqueRets);
         if (context.benchmarkProgress != NULL)
         {
@@ -1853,17 +2143,14 @@ namespace alpha_mu
 
       if (! uniqueDeals.empty())
       {
-        const unsigned effectiveWorkers =
-          (context.leafWorkers > 1 && maxMissTricks >= 3 ?
-            static_cast<unsigned>(context.leafWorkers) : 1U);
         vector<int> uniqueBestScores(uniqueDeals.size(), 0);
         vector<int> uniqueRets(uniqueDeals.size(), RETURN_NO_FAULT);
 
         chrono::steady_clock::time_point ddsStart;
         if (context.benchmarkProgress != NULL)
           ddsStart = chrono::steady_clock::now();
-        RunLeafSolveBatch(uniqueDeals, nullptr, uniquePreferredWorlds,
-          max(0, context.ddsThreadId), effectiveWorkers,
+        ExecutePoolAwareLeafBatch(uniqueDeals, nullptr,
+          uniquePreferredWorlds, maxMissTricks, context,
           uniqueBestScores, uniqueRets);
         if (context.benchmarkProgress != NULL)
         {
@@ -1968,11 +2255,22 @@ namespace alpha_mu
       const ParetoFront& front,
       const SearchExecutionContext& context)
     {
-      if (! context.bridgeSearch.enableAncestorCuts ||
-          context.bridgeSearch.upperMaxFronts.empty())
-      {
+      if (! context.bridgeSearch.enableAncestorCuts)
         return false;
-      }
+
+      const bool hasLocalUpper = ! context.bridgeSearch.upperMaxFronts.empty();
+      const bool skipThisRootMove =
+        context.bridgeSearch.hasSkipRootBoundMove &&
+        context.bridgeSearch.hasRootCandidateMove &&
+        (context.bridgeSearch.rootCandidateMove ==
+          context.bridgeSearch.skipRootBoundMove);
+      const bool hasSharedRoot =
+        (context.bridgeSearch.sharedRootFront != nullptr) &&
+        context.bridgeSearch.allowRootBoundPruning &&
+        (! skipThisRootMove);
+
+      if (! hasLocalUpper && ! hasSharedRoot)
+        return false;
 
       const ParetoFront optimisticFront = front.CompleteOptimistically(
         usefulWorlds,
@@ -1980,21 +2278,38 @@ namespace alpha_mu
       if (optimisticFront.ValidWorlds().PopCount() > front.ValidWorlds().PopCount())
         NoteOptimisticCompletion();
 
-      if (context.bridgeSearch.upperMaxFronts.back()->DominatesFront(
-            optimisticFront))
+      if (hasLocalUpper)
       {
-        NoteEarlyAlphaCut();
+        if (context.bridgeSearch.upperMaxFronts.back()->DominatesFront(
+              optimisticFront))
+        {
+          NoteEarlyAlphaCut();
+          return true;
+        }
+
+        for (unsigned i = 0U; i + 1U < context.bridgeSearch.upperMaxFronts.size(); i++)
+        {
+          if (context.bridgeSearch.upperMaxFronts[i]->DominatesFront(optimisticFront))
+          {
+            NoteDeepAlphaCut();
+            return true;
+          }
+        }
+      }
+
+      if (hasSharedRoot &&
+          context.bridgeSearch.sharedRootFront->DominatesCandidateOptimisticFront(
+            optimisticFront,
+            context.bridgeSearch.rootCandidateMove,
+            context.bridgeSearch.hasRootCandidateMove))
+      {
+        if (hasLocalUpper)
+          NoteDeepAlphaCut();
+        else
+          NoteEarlyAlphaCut();
         return true;
       }
 
-      for (unsigned i = 0U; i + 1U < context.bridgeSearch.upperMaxFronts.size(); i++)
-      {
-        if (context.bridgeSearch.upperMaxFronts[i]->DominatesFront(optimisticFront))
-        {
-          NoteDeepAlphaCut();
-          return true;
-        }
-      }
       return false;
     }
 
@@ -2161,6 +2476,12 @@ namespace alpha_mu
         currentUseful = currentUseful.Intersection(front.UsefulWorlds());
         if (ShouldFastBridgeAlphaCut(fast, currentUseful, front, context))
         {
+          if (context.bridgeSearch.sharedRootFront != nullptr)
+          {
+            front = front.CompleteOptimistically(
+              usefulWorlds,
+              MakeFastBridgeOptimisticValues(fast, context)).RestrictToUseful(usefulWorlds);
+          }
           tables.RecordCutoff(ply, fast.playerToMove, moves[i], tricksRemaining);
           complete = false;
           break;
@@ -2221,22 +2542,29 @@ namespace alpha_mu
         if (ttStats != NULL)
           ttStats->probes++;
 
-        const BridgeTTEntry * entry = tt->ProbeEntry(hash, usefulWorlds.bits);
-        if (entry != NULL)
+        BridgeTTEntry entrySnap;
+        ParetoFront cachedFront(fast.possibleWorlds.count);
+        bool hasCachedFront = false;
+        unsigned probeCollisions = 0U;
+        if (tt->ProbeCopy(
+              hash,
+              usefulWorlds.bits,
+              ttDepth,
+              entrySnap,
+              &cachedFront,
+              &hasCachedFront,
+              (ttStats != NULL ? &probeCollisions : nullptr)))
         {
-          if (entry->bestMoveSuit < 4U)
+          if (entrySnap.bestMoveSuit < 4U)
           {
-            ttBestMove = BridgeMove(static_cast<int>(entry->bestMoveSuit),
-              entry->bestMoveRank);
+            ttBestMove = BridgeMove(static_cast<int>(entrySnap.bestMoveSuit),
+              entrySnap.bestMoveRank);
             hasTTBestMove = true;
           }
 
-          if (entry->boundType != TT_BOUND_MOVE_ONLY &&
-              entry->frontIndex != UINT32_MAX &&
-              (entry->depth == ttDepth || entry->depth == kTTExactTerminalDepth))
+          if (hasCachedFront)
           {
-            const ParetoFront& cachedFront = tt->FrontAt(entry->frontIndex);
-            if (entry->boundType == TT_BOUND_EXACT)
+            if (entrySnap.boundType == TT_BOUND_EXACT)
             {
               if (ttStats != NULL)
                 ttStats->hits++;
@@ -2249,9 +2577,9 @@ namespace alpha_mu
             }
 
             if (context.bridgeSearch.enableAncestorCuts &&
-                entry->depth == ttDepth)
+                entrySnap.depth == ttDepth)
             {
-              if (maximizingNode && entry->boundType == TT_BOUND_LOWER &&
+              if (maximizingNode && entrySnap.boundType == TT_BOUND_LOWER &&
                   cachedFront.WinsAll(usefulWorlds))
               {
                 if (ttStats != NULL)
@@ -2263,7 +2591,7 @@ namespace alpha_mu
                   *upperSoundOut = false;
                 return cachedFront;
               }
-              if (! maximizingNode && entry->boundType == TT_BOUND_UPPER &&
+              if (! maximizingNode && entrySnap.boundType == TT_BOUND_UPPER &&
                   ShouldFastBridgeAlphaCut(
                     fast,
                     usefulWorlds.Intersection(cachedFront.UsefulWorlds()),
@@ -2284,7 +2612,7 @@ namespace alpha_mu
         }
         else if (ttStats != NULL)
         {
-          ttStats->collisions += tt->CountProbeCollisions(hash, usefulWorlds.bits);
+          ttStats->collisions += probeCollisions;
         }
       }
 
@@ -2500,6 +2828,12 @@ namespace alpha_mu
           currentUseful = currentUseful.Intersection(front.UsefulWorlds());
           if (ShouldFastBridgeAlphaCut(fast, currentUseful, front, context))
           {
+            if (context.bridgeSearch.sharedRootFront != nullptr)
+            {
+              front = front.CompleteOptimistically(
+                usefulWorlds,
+                MakeFastBridgeOptimisticValues(fast, context)).RestrictToUseful(usefulWorlds);
+            }
             tables.RecordCutoff(ply, fast.playerToMove, moves[i], tricksRemaining);
             selectedBestMove = moves[i];
             cutByAlpha = true;
@@ -2876,6 +3210,774 @@ namespace alpha_mu
     return (state.currentTrick.size() == 3 && child.currentTrick.empty() ? 1 : 0);
   }
 
+  namespace
+  {
+    unsigned DetermineRootPoolWorkerCount(
+      const SearchExecutionContext& context)
+    {
+      if (context.parallelMode == ALPHA_MU_PARALLEL_BOARD)
+        return 1U;
+
+      const int requested = max(context.rootWorkers, context.leafWorkers);
+      if (requested <= 1)
+        return 1U;
+
+      DDSInfo info;
+      memset(&info, 0, sizeof(info));
+      GetDDSInfo(&info);
+      const int configured = max(1, info.noOfThreads);
+      const int base = max(0, context.ddsThreadId);
+      if (base >= configured)
+        return 1U;
+      const int avail = configured - base;
+      return static_cast<unsigned>(min(requested, min(avail, 64)));
+    }
+
+    void ComputeRootMoveEquivalenceReps(
+      const FastBridgeState& rootFast,
+      const vector<BridgeChild>& children,
+      const FastBridgeState (&childFast)[52],
+      unsigned (&repIndex)[52])
+    {
+      const unsigned n = static_cast<unsigned>(children.size());
+      for (unsigned i = 0U; i < n; i++)
+        repIndex[i] = i;
+
+      if (n <= 1U)
+        return;
+
+      const int player = rootFast.playerToMove & 3;
+      const int p1 = (player + 1) & 3;
+      const int p2 = (player + 2) & 3;
+      const int p3 = (player + 3) & 3;
+
+      std::uint16_t trickSuitMask[4] = { 0U, 0U, 0U, 0U };
+      for (unsigned t = 0U; t < rootFast.trickSize; t++)
+      {
+        const int ts = rootFast.currentTrick[t].suit;
+        if (ts >= 0 && ts < 4)
+        {
+          trickSuitMask[ts] = static_cast<std::uint16_t>(
+            trickSuitMask[ts] |
+            static_cast<std::uint16_t>(
+              1U << static_cast<unsigned>(
+                RankValue(rootFast.currentTrick[t].rank))));
+        }
+      }
+
+      std::uint16_t otherUnionCache[52];
+      for (unsigned i = 0U; i < n; i++)
+      {
+        const int suit = children[i].move.suit;
+        std::uint16_t oth = trickSuitMask[suit];
+        std::uint64_t m = childFast[i].possibleWorlds.bits;
+        while (m != 0ULL)
+        {
+          const unsigned w = static_cast<unsigned>(__builtin_ctzll(m));
+          m &= (m - 1ULL);
+          oth = static_cast<std::uint16_t>(
+            oth |
+            rootFast.holdings[w][p1][suit] |
+            rootFast.holdings[w][p2][suit] |
+            rootFast.holdings[w][p3][suit]);
+        }
+        otherUnionCache[i] = oth;
+      }
+
+      for (unsigned i = 0U; i < n; i++)
+      {
+        if (repIndex[i] != i)
+          continue;
+        const int suitI = children[i].move.suit;
+        const unsigned rvI = static_cast<unsigned>(
+          RankValue(children[i].move.rank));
+        const std::uint64_t worldsI = childFast[i].possibleWorlds.bits;
+        const unsigned othI = static_cast<unsigned>(otherUnionCache[i]);
+
+        for (unsigned j = i + 1U; j < n; j++)
+        {
+          if (children[j].move.suit != suitI)
+            break;
+          if (childFast[j].possibleWorlds.bits != worldsI)
+            continue;
+          const unsigned rvJ = static_cast<unsigned>(
+            RankValue(children[j].move.rank));
+          const unsigned lo = min(rvI, rvJ);
+          const unsigned hi = max(rvI, rvJ);
+          const unsigned betweenClosed =
+            ((1U << (hi + 1U)) - 1U) & ~((1U << lo) - 1U);
+          if ((othI & betweenClosed) == 0U)
+            repIndex[j] = i;
+        }
+      }
+    }
+
+    void BuildOrderedRootRepresentatives(
+      const FastBridgeState& rootFast,
+      const vector<BridgeChild>& children,
+      const unsigned (&repIndex)[52],
+      const SearchExecutionContext& context,
+      const BridgeTranspositionTable * const tt,
+      const bool preserveGivenOrder,
+      vector<unsigned>& repOrderOut)
+    {
+      const unsigned n = static_cast<unsigned>(children.size());
+      repOrderOut.clear();
+      repOrderOut.reserve(n);
+      for (unsigned i = 0U; i < n; i++)
+      {
+        if (repIndex[i] == i)
+          repOrderOut.push_back(i);
+      }
+
+      if (preserveGivenOrder || repOrderOut.size() <= 1U ||
+          ! context.bridgeSearch.enableMoveOrdering)
+      {
+        return;
+      }
+
+      const WorldMask usefulWorlds = (! context.bridgeSearch.hasUsefulWorlds ?
+        rootFast.possibleWorlds :
+        context.bridgeSearch.usefulWorlds.Intersection(rootFast.possibleWorlds));
+
+      BridgeMove ttRootBest(-1, '\0');
+      bool hasTTRootBest = false;
+      if (tt != nullptr)
+      {
+        BridgeTTEntry rootEntry;
+        if (tt->ProbeCopy(
+              rootFast.zobristHash,
+              usefulWorlds.bits,
+              0U,
+              rootEntry,
+              nullptr,
+              nullptr,
+              nullptr) &&
+            rootEntry.bestMoveSuit < 4U)
+        {
+          ttRootBest = BridgeMove(
+            static_cast<int>(rootEntry.bestMoveSuit),
+            rootEntry.bestMoveRank);
+          hasTTRootBest = true;
+        }
+      }
+
+      if (hasTTRootBest)
+      {
+        for (unsigned k = 1U; k < static_cast<unsigned>(repOrderOut.size()); k++)
+        {
+          if (children[repOrderOut[k]].move == ttRootBest)
+          {
+            const unsigned bestIdx = repOrderOut[k];
+            for (unsigned j = k; j > 0U; j--)
+              repOrderOut[j] = repOrderOut[j - 1U];
+            repOrderOut[0] = bestIdx;
+            return;
+          }
+        }
+      }
+    }
+
+    struct RootChildEvalRecord
+    {
+      ParetoFront front;
+      BridgeSearchStats searchStats;
+      BridgeTTStats ttStats;
+      unsigned searchNodes;
+      unsigned ddsLeafCalls;
+      double ddsLeafSeconds;
+      double wallSeconds;
+      bool evaluated;
+
+      explicit RootChildEvalRecord(const unsigned worldCount = 0U) :
+        front(worldCount),
+        searchStats(),
+        ttStats(),
+        searchNodes(0U),
+        ddsLeafCalls(0U),
+        ddsLeafSeconds(0.0),
+        wallSeconds(0.0),
+        evaluated(false)
+      {
+      }
+    };
+
+    BridgeRootReport AnalyzeBridgeRootImpl(
+      const BridgeState& state,
+      const int tricksRemaining,
+      const SearchExecutionContext& context,
+      const bool useTT,
+      BridgeTranspositionTable * const tt,
+      BridgeTTStats * const ttStats,
+      const BridgeRootReport * const previousReport)
+    {
+      BridgeRootReport report(state.possibleWorlds.count);
+      if (state.possibleWorlds.Empty())
+        return report;
+
+      vector<BridgeChild> children = ExpandBridgeChildren(state);
+      if (children.empty())
+        return report;
+
+      const bool hasPrevOrder =
+        (previousReport != nullptr && ! previousReport->children.empty());
+      if (hasPrevOrder)
+      {
+        map<string, double> moveMu;
+        for (unsigned i = 0U; i < previousReport->children.size(); i++)
+        {
+          const BridgeMove& m = previousReport->children[i].move;
+          const string key = SuitName(m.suit) + string(1, m.rank);
+          moveMu[key] = previousReport->children[i].front.Mu();
+        }
+
+        for (unsigned i = 0U; i < children.size(); i++)
+        {
+          for (unsigned j = i + 1U; j < children.size(); j++)
+          {
+            const string ki = SuitName(children[i].move.suit) +
+              string(1, children[i].move.rank);
+            const string kj = SuitName(children[j].move.suit) +
+              string(1, children[j].move.rank);
+            const double mi = (moveMu.count(ki) ? moveMu[ki] : -1.0);
+            const double mj = (moveMu.count(kj) ? moveMu[kj] : -1.0);
+            if (mj > mi)
+              swap(children[i], children[j]);
+          }
+        }
+      }
+
+      const unsigned childCount = static_cast<unsigned>(children.size());
+      Check(childCount <= 52U,
+        "AnalyzeBridgeRootImpl expects at most 52 legal root moves");
+
+      const FastBridgeState rootFast = MakeFastBridgeState(state);
+      FastBridgeState childFast[52];
+      int childNextDepth[52];
+      for (unsigned i = 0U; i < childCount; i++)
+      {
+        const bool trickDone =
+          PlayFastBridgeMove(rootFast, children[i].move, childFast[i]);
+        childNextDepth[i] = tricksRemaining - (trickDone ? 1 : 0);
+      }
+
+      unsigned repIndex[52];
+      if (! hasPrevOrder && context.bridgeSearch.collapseEquivalentMoves)
+        ComputeRootMoveEquivalenceReps(rootFast, children, childFast, repIndex);
+      else
+      {
+        for (unsigned i = 0U; i < childCount; i++)
+          repIndex[i] = i;
+      }
+
+      bool repSkipRootBound[52];
+      memset(repSkipRootBound, 0, sizeof(repSkipRootBound));
+      if (context.bridgeSearch.hasSkipRootBoundMove)
+      {
+        for (unsigned i = 0U; i < childCount; i++)
+        {
+          if (children[i].move == context.bridgeSearch.skipRootBoundMove)
+            repSkipRootBound[repIndex[i]] = true;
+        }
+      }
+
+      vector<unsigned> repOrder;
+      BuildOrderedRootRepresentatives(
+        rootFast,
+        children,
+        repIndex,
+        context,
+        tt,
+        hasPrevOrder,
+        repOrder);
+
+      const unsigned uniqueCount = static_cast<unsigned>(repOrder.size());
+      const double previousRootMu = (previousReport == nullptr ? -1.0 :
+        previousReport->rootFront.Mu());
+
+      std::unique_ptr<BridgeDDSLeafCache> ownedLeafCache;
+      BridgeDDSLeafCache * const activeLeafCache =
+        (context.ddsLeafCache != nullptr ?
+          context.ddsLeafCache :
+          (ownedLeafCache.reset(new BridgeDDSLeafCache(1U << 15)),
+            ownedLeafCache.get()));
+
+      const unsigned poolWorkers = DetermineRootPoolWorkerCount(context);
+      AlphaMuWorkerPool ownedPool(max(0, context.ddsThreadId), poolWorkers);
+      AlphaMuWorkerPool * const activePool =
+        (context.workerPool != nullptr ? context.workerPool : &ownedPool);
+
+      const bool rootIsMax = (SeatSide(state.playerToMove) == state.maxSide);
+      const bool enableSharedRootBound =
+        rootIsMax &&
+        context.bridgeSearch.enableAncestorCuts &&
+        context.bridgeSearch.allowRootBoundPruning;
+      SharedRootFrontBound sharedBound(state.possibleWorlds.count);
+
+      vector<RootChildEvalRecord> records(
+        childCount, RootChildEvalRecord(state.possibleWorlds.count));
+
+      const auto evalOneRepresentative =
+        [&](const unsigned idx,
+            const int assignedThrId,
+            const FastSearchTables * const seedTables,
+            FastSearchTables * const outTables,
+            SharedRootFrontBound * const rootBoundPtr)
+        {
+          RootChildEvalRecord& rec = records[idx];
+          const chrono::steady_clock::time_point tStart =
+            chrono::steady_clock::now();
+
+          BenchmarkBoardProgressContext childProgress;
+          childProgress.totalStart = tStart;
+          childProgress.boardStart = tStart;
+          childProgress.reportIntervalSeconds = 1.0e30;
+          childProgress.nextReportSeconds = 1.0e30;
+
+          SearchExecutionContext childContext(context);
+          childContext.ddsThreadId = assignedThrId;
+          childContext.benchmarkProgress = &childProgress;
+          childContext.ddsLeafCache = activeLeafCache;
+          childContext.workerPool = activePool;
+          childContext.leafWorkers = static_cast<int>(poolWorkers);
+          childContext.rootWorkers = 1;
+          childContext.parallelMode = ALPHA_MU_PARALLEL_SERIAL;
+          childContext.bridgeSearch.upperMaxFronts.clear();
+          childContext.bridgeSearch.upperMaxFronts.reserve(16U);
+          childContext.bridgeSearch.hasRootCandidateMove = true;
+          childContext.bridgeSearch.rootCandidateMove = children[idx].move;
+          childContext.bridgeSearch.sharedRootFront =
+            (repSkipRootBound[idx] ? nullptr : rootBoundPtr);
+
+          FastSearchTables localTables;
+          if (seedTables != nullptr)
+            memcpy(localTables.history, seedTables->history, sizeof(localTables.history));
+
+          BridgeSearchStats * const prevStats = GetActiveBridgeSearchStats();
+          SetActiveBridgeSearchStats(&rec.searchStats);
+
+          bool childComplete = false;
+          bool childUpperSound = false;
+          if (useTT)
+          {
+            rec.front = SearchFastBridgeStateWithTTExactImpl(
+              childFast[idx],
+              childNextDepth[idx],
+              0U,
+              localTables,
+              childContext,
+              tt,
+              &rec.ttStats,
+              &childComplete,
+              &childUpperSound);
+          }
+          else
+          {
+            rec.front = SearchFastBridgeStateExactImpl(
+              childFast[idx],
+              childNextDepth[idx],
+              0U,
+              localTables,
+              childContext,
+              &childComplete);
+          }
+
+          SetActiveBridgeSearchStats(prevStats);
+
+          if (outTables != nullptr)
+            *outTables = localTables;
+
+          rec.wallSeconds = chrono::duration<double>(
+            chrono::steady_clock::now() - tStart).count();
+          rec.searchNodes = static_cast<unsigned>(childProgress.recursiveCalls);
+          rec.ddsLeafCalls = static_cast<unsigned>(childProgress.ddsLeafCalls);
+          rec.ddsLeafSeconds = childProgress.ddsLeafSeconds;
+          rec.evaluated = true;
+        };
+
+      // Phase 1 (YBWC Elder Brother): search the highest-priority root move
+      // first so its DDS leaves utilize all available P-core slots and establish
+      // an exact incumbent root front + warm TT/history for young brothers.
+      const unsigned elderIdx = repOrder[0];
+      {
+        activePool->NoteRootWorkersActive(1U);
+        std::uint64_t elderMask = 0ULL;
+        int elderThrId = activePool->AcquirePrimarySlot(elderMask);
+        if (elderThrId < 0)
+          elderThrId = max(0, context.ddsThreadId);
+        ScopedWorkerPoolSlots elderGuard(activePool, elderMask);
+        evalOneRepresentative(
+          elderIdx, elderThrId, nullptr, nullptr, nullptr);
+        activePool->NoteRootWorkerFinished();
+      }
+
+      BridgeSearchStats * const callerSearchStats = GetActiveBridgeSearchStats();
+      if (hasPrevOrder &&
+          useTT &&
+          context.bridgeSearch.enableAncestorCuts &&
+          previousRootMu >= 0.0 &&
+          fabs(records[elderIdx].front.Mu() - previousRootMu) < 1e-9)
+      {
+        if (callerSearchStats != nullptr)
+          callerSearchStats->Add(records[elderIdx].searchStats);
+        if (ttStats != nullptr)
+        {
+          ttStats->probes += records[elderIdx].ttStats.probes;
+          ttStats->hits += records[elderIdx].ttStats.hits;
+          ttStats->stores += records[elderIdx].ttStats.stores;
+          ttStats->collisions += records[elderIdx].ttStats.collisions;
+        }
+        BridgeRootChildReport childReport(state.possibleWorlds.count);
+        childReport.move = children[elderIdx].move;
+        childReport.front = records[elderIdx].front;
+#ifndef NDEBUG
+        DebugCheckFrontForBridgeState(childReport.front, children[elderIdx].state,
+          "AnalyzeBridgeRootImpl elder child front");
+#endif
+        childReport.validWorlds = childReport.front.ValidWorlds();
+        childReport.usefulWorlds = childReport.front.UsefulWorlds();
+        childReport.mu = childReport.front.Mu();
+        childReport.searchNodes = records[elderIdx].searchNodes;
+        childReport.ddsLeafCalls = records[elderIdx].ddsLeafCalls;
+        childReport.ddsLeafSeconds = records[elderIdx].ddsLeafSeconds;
+        report.searchNodes += childReport.searchNodes;
+        report.ddsLeafCalls += childReport.ddsLeafCalls;
+        report.ddsLeafSeconds += childReport.ddsLeafSeconds;
+        report.children.push_back(childReport);
+        report.rootFront = ParetoFront::MaxMerge(report.rootFront,
+          childReport.front);
+        NoteRootCut();
+        report.validWorlds = report.rootFront.ValidWorlds();
+        report.usefulWorlds = report.rootFront.UsefulWorlds();
+        return report;
+      }
+
+      if (enableSharedRootBound)
+        sharedBound.MergeCompletedChild(children[elderIdx].move, records[elderIdx].front);
+
+      // Phase 2 (YBWC Young Brothers): evaluate remaining unique representatives
+      // in parallel across up to poolWorkers P-cores when multiple young brothers exist.
+      double youngPhaseWallSeconds = 0.0;
+      size_t stopOrderLimit = uniqueCount;
+
+      if (uniqueCount > 1U)
+      {
+        SharedRootFrontBound * const boundForYoung =
+          (enableSharedRootBound ? &sharedBound : nullptr);
+        const unsigned activeWorldCount = state.possibleWorlds.PopCount();
+        // When tricksRemaining <= 2 and activeWorldCount >= 16, each leaf batch
+        // already saturates all 8 P-cores with worldIndex % 8 TransTableL affinity,
+        // so sequential root progression maximizes cross-child TT + leaf-cache +
+        // SharedRootFrontBound reuse with zero duplicate leaf stampede.
+        // For deeper trees (depth >= 3) or narrower world sets (< 16 worlds),
+        // parallel YBWC root workers saturate all P-cores across the search tree.
+        const bool shallowWideLeafRegime =
+          (tricksRemaining <= 2 && activeWorldCount >= 16U);
+        const bool runParallelYoung =
+          (context.workerPool == nullptr) &&
+          (poolWorkers > 1U) &&
+          (uniqueCount > 2U) &&
+          (! shallowWideLeafRegime);
+
+        const chrono::steady_clock::time_point youngStart =
+          chrono::steady_clock::now();
+
+        if (! runParallelYoung)
+        {
+          activePool->NoteRootWorkersActive(1U);
+          std::uint64_t seqMask = 0ULL;
+          int seqThrId = activePool->AcquirePrimarySlot(seqMask);
+          if (seqThrId < 0)
+            seqThrId = max(0, context.ddsThreadId);
+          ScopedWorkerPoolSlots seqGuard(activePool, seqMask);
+
+          for (unsigned k = 1U; k < uniqueCount; k++)
+          {
+            const unsigned idx = repOrder[k];
+            evalOneRepresentative(
+              idx, seqThrId, nullptr, nullptr, boundForYoung);
+            if (boundForYoung != nullptr)
+              boundForYoung->MergeCompletedChild(children[idx].move, records[idx].front);
+            if (hasPrevOrder &&
+                useTT &&
+                context.bridgeSearch.enableAncestorCuts &&
+                previousRootMu >= 0.0 &&
+                fabs(records[idx].front.Mu() - previousRootMu) < 1e-9)
+            {
+              stopOrderLimit = static_cast<size_t>(k) + 1U;
+              break;
+            }
+          }
+          activePool->NoteRootWorkerFinished();
+        }
+        else
+        {
+          const size_t youngWorkers = min(
+            static_cast<size_t>(poolWorkers),
+            static_cast<size_t>(uniqueCount - 1U));
+          activePool->NoteRootWorkersActive(static_cast<unsigned>(youngWorkers));
+          int workerPrimaryThrIds[64];
+          std::uint64_t workerPrimaryMasks[64];
+          for (size_t w = 0U; w < youngWorkers; w++)
+          {
+            workerPrimaryMasks[w] = 0ULL;
+            workerPrimaryThrIds[w] =
+              activePool->AcquirePrimarySlot(workerPrimaryMasks[w]);
+            Check(workerPrimaryThrIds[w] >= 0,
+              "AnalyzeBridgeRootImpl must pre-reserve a unique DDS thread slot for every young-brother worker");
+          }
+
+          // Guard all pre-reserved slots in case of early exception before workers claim them.
+          std::uint64_t unownedMask = 0ULL;
+          for (size_t w = 0U; w < youngWorkers; w++)
+            unownedMask |= workerPrimaryMasks[w];
+          ScopedWorkerPoolSlots batchFallbackGuard(activePool, unownedMask);
+          batchFallbackGuard.mask = 0ULL; // Ownership transferred to per-worker guards below.
+
+          std::atomic<size_t> nextOrderIdx(1U);
+          std::atomic<size_t> cutoffOrderLimit(static_cast<size_t>(uniqueCount));
+          AlphaMuSpinLock errorLock;
+          std::exception_ptr workerError;
+
+          const auto runWorkerLoop = [&](const size_t wIdx)
+          {
+            const int workerThrId = workerPrimaryThrIds[wIdx];
+            ScopedWorkerPoolSlots workerGuard(activePool, workerPrimaryMasks[wIdx]);
+
+            while (true)
+            {
+              const size_t k = nextOrderIdx.fetch_add(1U, std::memory_order_relaxed);
+              if (k >= static_cast<size_t>(uniqueCount) ||
+                  k >= cutoffOrderLimit.load(std::memory_order_acquire))
+              {
+                break;
+              }
+
+              try
+              {
+                const unsigned idx = repOrder[k];
+                evalOneRepresentative(
+                  idx, workerThrId, nullptr, nullptr, boundForYoung);
+                if (boundForYoung != nullptr)
+                {
+                  boundForYoung->MergeCompletedChild(
+                    children[idx].move, records[idx].front);
+                }
+                if (hasPrevOrder &&
+                    useTT &&
+                    context.bridgeSearch.enableAncestorCuts &&
+                    previousRootMu >= 0.0 &&
+                    fabs(records[idx].front.Mu() - previousRootMu) < 1e-9)
+                {
+                  size_t prevLim = cutoffOrderLimit.load(std::memory_order_relaxed);
+                  const size_t candLim = k + 1U;
+                  while (candLim < prevLim &&
+                         ! cutoffOrderLimit.compare_exchange_weak(
+                             prevLim,
+                             candLim,
+                             std::memory_order_release,
+                             std::memory_order_relaxed))
+                  {
+                  }
+                }
+              }
+              catch (...)
+              {
+                std::lock_guard<AlphaMuSpinLock> errGuard(errorLock);
+                if (! workerError)
+                  workerError = std::current_exception();
+                cutoffOrderLimit.store(0U, std::memory_order_release);
+                break;
+              }
+            }
+            activePool->NoteRootWorkerFinished();
+          };
+
+#if defined(__APPLE__) && defined(DDS_THREADS_GCD)
+          const auto * const workerFnPtr = &runWorkerLoop;
+          dispatch_apply(youngWorkers,
+            dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+            ^(size_t w)
+          {
+            (void) pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+            (*workerFnPtr)(w);
+          });
+#else
+          vector<thread> threads;
+          threads.reserve(youngWorkers);
+          for (size_t w = 0U; w < youngWorkers; w++)
+            threads.emplace_back(runWorkerLoop, w);
+          for (size_t w = 0U; w < threads.size(); w++)
+            threads[w].join();
+#endif
+
+          if (workerError)
+            std::rethrow_exception(workerError);
+
+          stopOrderLimit = cutoffOrderLimit.load(std::memory_order_acquire);
+        }
+
+        youngPhaseWallSeconds = chrono::duration<double>(
+          chrono::steady_clock::now() - youngStart).count();
+      }
+
+      // Phase 3: Deterministic in-order collation across children[0 .. childCount-1].
+      double summedYoungLeafSeconds = 0.0;
+      double summedYoungTaskWallSeconds = 0.0;
+      const size_t collateLimit =
+        (hasPrevOrder ? min(static_cast<size_t>(childCount), stopOrderLimit) :
+          static_cast<size_t>(childCount));
+
+      for (size_t idxSz = 0U; idxSz < collateLimit; idxSz++)
+      {
+        const unsigned i = static_cast<unsigned>(idxSz);
+        const unsigned rep = repIndex[i];
+        const RootChildEvalRecord& repRec = records[rep];
+        Check(repRec.evaluated,
+          "AnalyzeBridgeRootImpl must evaluate every representative before collation");
+
+        BridgeRootChildReport childReport(state.possibleWorlds.count);
+        childReport.move = children[i].move;
+        childReport.front = repRec.front;
+
+        if (rep == i)
+        {
+          if (callerSearchStats != nullptr)
+            callerSearchStats->Add(repRec.searchStats);
+          if (ttStats != nullptr)
+          {
+            ttStats->probes += repRec.ttStats.probes;
+            ttStats->hits += repRec.ttStats.hits;
+            ttStats->stores += repRec.ttStats.stores;
+            ttStats->collisions += repRec.ttStats.collisions;
+          }
+          childReport.searchNodes = repRec.searchNodes;
+          childReport.ddsLeafCalls = repRec.ddsLeafCalls;
+          childReport.ddsLeafSeconds = repRec.ddsLeafSeconds;
+          if (i != elderIdx)
+          {
+            summedYoungLeafSeconds += repRec.ddsLeafSeconds;
+            summedYoungTaskWallSeconds += repRec.wallSeconds;
+          }
+        }
+        else
+        {
+          NoteEquivalentMovesCollapsed(1U);
+          if (useTT)
+          {
+            NoteTTCut();
+            if (ttStats != nullptr)
+            {
+              ttStats->probes++;
+              ttStats->hits++;
+            }
+          }
+          childReport.searchNodes = 1U;
+          childReport.ddsLeafCalls = 0U;
+          childReport.ddsLeafSeconds = 0.0;
+        }
+
+#ifndef NDEBUG
+        DebugCheckFrontForBridgeState(childReport.front, children[i].state,
+          "AnalyzeBridgeRootImpl child front");
+#endif
+        childReport.validWorlds = childReport.front.ValidWorlds();
+        childReport.usefulWorlds = childReport.front.UsefulWorlds();
+        childReport.mu = childReport.front.Mu();
+
+        report.searchNodes += childReport.searchNodes;
+        report.ddsLeafCalls += childReport.ddsLeafCalls;
+        report.children.push_back(childReport);
+
+        report.rootFront = ParetoFront::MaxMerge(report.rootFront, childReport.front);
+
+        if (hasPrevOrder &&
+            useTT &&
+            context.bridgeSearch.enableAncestorCuts &&
+            previousRootMu >= 0.0 &&
+            fabs(report.rootFront.Mu() - previousRootMu) < 1e-9)
+        {
+          NoteRootCut();
+          break;
+        }
+      }
+
+      if (sharedBound.AnyCutTriggered() && report.rootFront.vectors.size() > 1U)
+      {
+        ParetoFront compactedRoot(state.possibleWorlds.count);
+        for (size_t vi = 0U; vi < report.rootFront.vectors.size(); vi++)
+        {
+          const OutcomeVector& cand = report.rootFront.vectors[vi];
+          bool absorbedByFull = false;
+          for (size_t vj = 0U; vj < report.rootFront.vectors.size(); vj++)
+          {
+            if (vi == vj)
+              continue;
+            const OutcomeVector& other = report.rootFront.vectors[vj];
+            if (cand.valid == other.valid)
+              continue;
+            if ((cand.valid.bits & ~other.valid.bits) == 0ULL &&
+                other.RestrictToUseful(cand.valid).Dominates(cand))
+            {
+              absorbedByFull = true;
+              break;
+            }
+          }
+          if (! absorbedByFull)
+            compactedRoot.Insert(cand);
+        }
+        report.rootFront = compactedRoot;
+      }
+
+      double attributedYoungLeafSeconds = summedYoungLeafSeconds;
+      if (summedYoungTaskWallSeconds > 1.0e-9 &&
+          youngPhaseWallSeconds > 0.0 &&
+          summedYoungTaskWallSeconds > youngPhaseWallSeconds)
+      {
+        attributedYoungLeafSeconds =
+          summedYoungLeafSeconds * (youngPhaseWallSeconds / summedYoungTaskWallSeconds);
+      }
+      report.ddsLeafSeconds =
+        records[elderIdx].ddsLeafSeconds + attributedYoungLeafSeconds;
+
+      // Store best root move into TT so subsequent iterative-deepening passes
+      // immediately order the PV move as the Elder Brother.
+      if (useTT && tt != nullptr && ! report.children.empty())
+      {
+        unsigned bestIdx = 0U;
+        double bestMu = report.children[0].mu;
+        for (unsigned i = 1U; i < report.children.size(); i++)
+        {
+          if (report.children[i].mu > bestMu ||
+              (report.children[i].mu == bestMu &&
+               BridgeMoveLess(report.children[i].move, report.children[bestIdx].move)))
+          {
+            bestIdx = i;
+            bestMu = report.children[i].mu;
+          }
+        }
+        const WorldMask rootUseful = (! context.bridgeSearch.hasUsefulWorlds ?
+          rootFast.possibleWorlds :
+          context.bridgeSearch.usefulWorlds.Intersection(rootFast.possibleWorlds));
+        const std::uint8_t rootTTDepth = static_cast<std::uint8_t>(
+          tricksRemaining <= 0 ? 0 :
+          (tricksRemaining >= static_cast<int>(kTTExactTerminalDepth) ?
+            static_cast<int>(kTTExactTerminalDepth) - 1 : tricksRemaining));
+        tt->StoreWithMove(
+          rootFast.zobristHash,
+          rootUseful.bits,
+          nullptr,
+          rootTTDepth,
+          TT_BOUND_MOVE_ONLY,
+          &report.children[bestIdx].move);
+      }
+
+      report.validWorlds = report.rootFront.ValidWorlds();
+      report.usefulWorlds = report.rootFront.UsefulWorlds();
+      return report;
+    }
+  }
+
   static ParetoFront SearchBridgeStateInternalExact(
     const BridgeState& state,
     const int tricksRemaining,
@@ -2895,6 +3997,44 @@ namespace alpha_mu
         DebugCheckDDSLeafWorld(state, state.worlds[i], i);
     }
 #endif
+    if (context.parallelMode == ALPHA_MU_PARALLEL_ROOT &&
+        context.rootWorkers > 1 &&
+        context.workerPool == nullptr &&
+        tricksRemaining > 0 &&
+        state.possibleWorlds.PopCount() > 1U &&
+        SeatSide(state.playerToMove) == state.maxSide &&
+        ! context.bridgeSearch.hasUsefulWorlds &&
+        context.bridgeSearch.upperMaxFronts.empty())
+    {
+      MaybeReportBenchmarkBoardProgressCounts(
+        state.possibleWorlds.PopCount(),
+        static_cast<unsigned>(state.currentTrick.size()),
+        state.playerToMove,
+        tricksRemaining,
+        context);
+      SearchExecutionContext rootParContext(context);
+      rootParContext.parallelMode = ALPHA_MU_PARALLEL_SERIAL;
+      rootParContext.leafWorkers = context.rootWorkers;
+      const BridgeRootReport rootRep = AnalyzeBridgeRootImpl(
+        state, tricksRemaining, rootParContext, false, nullptr, nullptr, nullptr);
+      if (context.benchmarkProgress != nullptr)
+      {
+        context.benchmarkProgress->recursiveCalls += rootRep.searchNodes;
+        context.benchmarkProgress->ddsLeafCalls += rootRep.ddsLeafCalls;
+        context.benchmarkProgress->ddsLeafSeconds += rootRep.ddsLeafSeconds;
+      }
+      if (exactComplete != NULL)
+        *exactComplete = true;
+      if (! rootRep.children.empty())
+      {
+#ifndef NDEBUG
+        DebugCheckFrontForBridgeState(rootRep.rootFront, state,
+          "SearchBridgeStateInternalExact parallel root result");
+#endif
+        return rootRep.rootFront;
+      }
+    }
+
     const FastBridgeState fast = MakeFastBridgeState(state);
     SearchExecutionContext mutableContext(context);
     mutableContext.bridgeSearch.upperMaxFronts.reserve(16U);
@@ -2962,6 +4102,44 @@ namespace alpha_mu
         DebugCheckDDSLeafWorld(state, state.worlds[i], i);
     }
 #endif
+    if (context.parallelMode == ALPHA_MU_PARALLEL_ROOT &&
+        context.rootWorkers > 1 &&
+        context.workerPool == nullptr &&
+        tricksRemaining > 0 &&
+        state.possibleWorlds.PopCount() > 1U &&
+        SeatSide(state.playerToMove) == state.maxSide &&
+        ! context.bridgeSearch.hasUsefulWorlds &&
+        context.bridgeSearch.upperMaxFronts.empty())
+    {
+      MaybeReportBenchmarkBoardProgressCounts(
+        state.possibleWorlds.PopCount(),
+        static_cast<unsigned>(state.currentTrick.size()),
+        state.playerToMove,
+        tricksRemaining,
+        context);
+      SearchExecutionContext rootParContext(context);
+      rootParContext.parallelMode = ALPHA_MU_PARALLEL_SERIAL;
+      rootParContext.leafWorkers = context.rootWorkers;
+      const BridgeRootReport rootRep = AnalyzeBridgeRootImpl(
+        state, tricksRemaining, rootParContext, true, tt, ttStats, nullptr);
+      if (context.benchmarkProgress != nullptr)
+      {
+        context.benchmarkProgress->recursiveCalls += rootRep.searchNodes;
+        context.benchmarkProgress->ddsLeafCalls += rootRep.ddsLeafCalls;
+        context.benchmarkProgress->ddsLeafSeconds += rootRep.ddsLeafSeconds;
+      }
+      if (exactComplete != NULL)
+        *exactComplete = ! context.bridgeSearch.enableAncestorCuts;
+      if (! rootRep.children.empty())
+      {
+#ifndef NDEBUG
+        DebugCheckFrontForBridgeState(rootRep.rootFront, state,
+          "SearchBridgeStateWithTTExact parallel root result");
+#endif
+        return rootRep.rootFront;
+      }
+    }
+
     const FastBridgeState fast = MakeFastBridgeState(state);
     SearchExecutionContext mutableContext(context);
     mutableContext.bridgeSearch.upperMaxFronts.reserve(16U);
@@ -2991,58 +4169,8 @@ namespace alpha_mu
     const int tricksRemaining,
     const SearchExecutionContext& context)
   {
-    BridgeRootReport report(state.possibleWorlds.count);
-    if (state.possibleWorlds.Empty())
-      return report;
-
-    const vector<BridgeChild> children = ExpandBridgeChildren(state);
-    std::unique_ptr<BridgeDDSLeafCache> ownedLeafCache;
-    if (context.ddsLeafCache == nullptr)
-      ownedLeafCache.reset(new BridgeDDSLeafCache(1U << 14));
-    const int liveMaxLeafWorkers = (context.leafWorkers > 1 ?
-      static_cast<int>(DetectAlphaMuLeafWorkerCount(context.ddsThreadId)) : 1);
-
-    for (unsigned i = 0; i < children.size(); i++)
-    {
-      BridgeRootChildReport childReport(state.possibleWorlds.count);
-      childReport.move = children[i].move;
-      const int nextDepth = tricksRemaining - BridgeDepthCost(state,
-        children[i].state);
-      BenchmarkBoardProgressContext childProgress;
-      childProgress.totalStart = chrono::steady_clock::now();
-      childProgress.boardStart = childProgress.totalStart;
-      childProgress.reportIntervalSeconds = 1.0e30;
-      childProgress.nextReportSeconds = 1.0e30;
-      SearchExecutionContext childContext(context);
-      childContext.benchmarkProgress = &childProgress;
-      childContext.leafWorkers = min(max(1, childContext.leafWorkers),
-        liveMaxLeafWorkers);
-      if (childContext.ddsLeafCache == nullptr)
-        childContext.ddsLeafCache = ownedLeafCache.get();
-      childReport.front = SearchBridgeState(children[i].state, nextDepth,
-        childContext);
-#ifndef NDEBUG
-      DebugCheckFrontForBridgeState(childReport.front, children[i].state,
-        "AnalyzeBridgeRoot child front");
-#endif
-      childReport.validWorlds = childReport.front.ValidWorlds();
-      childReport.usefulWorlds = childReport.front.UsefulWorlds();
-      childReport.mu = childReport.front.Mu();
-      childReport.searchNodes = static_cast<unsigned>(childProgress.recursiveCalls);
-      childReport.ddsLeafCalls = static_cast<unsigned>(childProgress.ddsLeafCalls);
-      childReport.ddsLeafSeconds = childProgress.ddsLeafSeconds;
-      report.searchNodes += childReport.searchNodes;
-      report.ddsLeafCalls += childReport.ddsLeafCalls;
-      report.ddsLeafSeconds += childReport.ddsLeafSeconds;
-      report.children.push_back(childReport);
-      report.rootFront = ParetoFront::MaxMerge(report.rootFront,
-        childReport.front);
-    }
-
-    report.validWorlds = report.rootFront.ValidWorlds();
-    report.usefulWorlds = report.rootFront.UsefulWorlds();
-
-    return report;
+    return AnalyzeBridgeRootImpl(
+      state, tricksRemaining, context, false, nullptr, nullptr, nullptr);
   }
 
   BridgeRootReport AnalyzeBridgeRoot(
@@ -3060,95 +4188,8 @@ namespace alpha_mu
     BridgeTTStats* ttStats,
     const BridgeRootReport* previousReport)
   {
-    BridgeRootReport report(state.possibleWorlds.count);
-    if (state.possibleWorlds.Empty())
-      return report;
-
-    vector<BridgeChild> children = ExpandBridgeChildren(state);
-    if (children.empty())
-      return report;
-
-    if (previousReport != NULL && ! previousReport->children.empty())
-    {
-      map<string, double> moveMu;
-      for (unsigned i = 0; i < previousReport->children.size(); i++)
-      {
-        const BridgeMove& m = previousReport->children[i].move;
-        const string key = SuitName(m.suit) + string(1, m.rank);
-        moveMu[key] = previousReport->children[i].front.Mu();
-      }
-
-      for (unsigned i = 0; i < children.size(); i++)
-      {
-        for (unsigned j = i + 1; j < children.size(); j++)
-        {
-          const string ki = SuitName(children[i].move.suit) +
-            string(1, children[i].move.rank);
-          const string kj = SuitName(children[j].move.suit) +
-            string(1, children[j].move.rank);
-          const double mi = (moveMu.count(ki) ? moveMu[ki] : -1.0);
-          const double mj = (moveMu.count(kj) ? moveMu[kj] : -1.0);
-          if (mj > mi)
-            swap(children[i], children[j]);
-        }
-      }
-    }
-
-    const double previousRootMu = (previousReport == NULL ? -1.0 :
-      previousReport->rootFront.Mu());
-    std::unique_ptr<BridgeDDSLeafCache> ownedLeafCache;
-    if (context.ddsLeafCache == nullptr)
-      ownedLeafCache.reset(new BridgeDDSLeafCache(1U << 14));
-    const int liveMaxLeafWorkers = (context.leafWorkers > 1 ?
-      static_cast<int>(DetectAlphaMuLeafWorkerCount(context.ddsThreadId)) : 1);
-
-    for (unsigned i = 0; i < children.size(); i++)
-    {
-      BridgeRootChildReport childReport(state.possibleWorlds.count);
-      childReport.move = children[i].move;
-      const int nextDepth = tricksRemaining - BridgeDepthCost(state,
-        children[i].state);
-      BenchmarkBoardProgressContext childProgress;
-      childProgress.totalStart = chrono::steady_clock::now();
-      childProgress.boardStart = childProgress.totalStart;
-      childProgress.reportIntervalSeconds = 1.0e30;
-      childProgress.nextReportSeconds = 1.0e30;
-      SearchExecutionContext childContext(context);
-      childContext.benchmarkProgress = &childProgress;
-      childContext.leafWorkers = min(max(1, childContext.leafWorkers),
-        liveMaxLeafWorkers);
-      if (childContext.ddsLeafCache == nullptr)
-        childContext.ddsLeafCache = ownedLeafCache.get();
-      childReport.front = SearchBridgeStateWithTT(
-        children[i].state, nextDepth, childContext, tt, ttStats);
-#ifndef NDEBUG
-      DebugCheckFrontForBridgeState(childReport.front, children[i].state,
-        "AnalyzeBridgeRootWithTT child front");
-#endif
-      childReport.validWorlds = childReport.front.ValidWorlds();
-      childReport.usefulWorlds = childReport.front.UsefulWorlds();
-      childReport.mu = childReport.front.Mu();
-      childReport.searchNodes = static_cast<unsigned>(childProgress.recursiveCalls);
-      childReport.ddsLeafCalls = static_cast<unsigned>(childProgress.ddsLeafCalls);
-      childReport.ddsLeafSeconds = childProgress.ddsLeafSeconds;
-      report.searchNodes += childReport.searchNodes;
-      report.ddsLeafCalls += childReport.ddsLeafCalls;
-      report.ddsLeafSeconds += childReport.ddsLeafSeconds;
-      report.children.push_back(childReport);
-      report.rootFront = ParetoFront::MaxMerge(report.rootFront,
-        childReport.front);
-      if (context.bridgeSearch.enableAncestorCuts && previousRootMu >= 0.0 &&
-          fabs(report.rootFront.Mu() - previousRootMu) < 1e-9)
-      {
-        NoteRootCut();
-        break;
-      }
-    }
-
-    report.validWorlds = report.rootFront.ValidWorlds();
-    report.usefulWorlds = report.rootFront.UsefulWorlds();
-
-    return report;
+    return AnalyzeBridgeRootImpl(
+      state, tricksRemaining, context, true, tt, ttStats, previousReport);
   }
 
   int BestScore(const futureTricks& fut)

@@ -8,12 +8,60 @@
 
 #include "alpha_mu_core.h"
 
+#include <memory>
+#include <mutex>
+#include <thread>
+
+#if defined(__APPLE__) && defined(DDS_THREADS_GCD)
+#include <dispatch/dispatch.h>
+#include <pthread.h>
+#endif
+
 namespace alpha_mu
 {
   using namespace std;
 
   namespace
   {
+    struct ReusableDecisionTTLease
+    {
+      std::unique_lock<std::mutex> lock;
+      std::unique_ptr<BridgeTranspositionTable> fallbackTT;
+      BridgeTranspositionTable * ptr;
+
+      ReusableDecisionTTLease() :
+        lock(),
+        fallbackTT(),
+        ptr(nullptr)
+      {
+        static std::mutex sPoolMutex;
+        static std::unique_ptr<BridgeTranspositionTable> sPooledTT;
+        static size_t sPooledCap = 0U;
+
+        const size_t desiredCap = DefaultBridgeTTCapacity();
+        std::unique_lock<std::mutex> tryGuard(sPoolMutex, std::try_to_lock);
+        if (tryGuard.owns_lock())
+        {
+          if (! sPooledTT || sPooledCap != desiredCap)
+          {
+            sPooledTT.reset(new BridgeTranspositionTable(desiredCap));
+            sPooledCap = sPooledTT->TotalCapacity();
+            sPooledCap = desiredCap;
+          }
+          else
+          {
+            sPooledTT->Clear();
+          }
+          lock = std::move(tryGuard);
+          ptr = sPooledTT.get();
+        }
+        else
+        {
+          fallbackTT.reset(new BridgeTranspositionTable(desiredCap));
+          ptr = fallbackTT.get();
+        }
+      }
+    };
     ParsedWorld BuildActualRemainingWorld(
       const dealPBN& deal,
       const vector<PlayHistoryEvent>& playedCards)
@@ -527,10 +575,16 @@ namespace alpha_mu
     DDSInfo ddsInfo;
     memset(&ddsInfo, 0, sizeof(ddsInfo));
     GetDDSInfo(&ddsInfo);
-    if (ddsInfo.noOfThreads < 8)
-      SetMaxThreads(0);
+    const int minDesiredDDSThreads = max(8, request.maxWorkers);
+    if (ddsInfo.noOfThreads < minDesiredDDSThreads)
+    {
+      SetMaxThreads(request.maxWorkers > 8 ? request.maxWorkers : 0);
+    }
+    const unsigned workerBudget = ResolveAlphaMuWorkerBudget(request.maxWorkers, 0);
+
     InitZobrist();
-    BridgeTranspositionTable tt(1U << 20);
+    ReusableDecisionTTLease ttLease;
+    BridgeTranspositionTable& tt = *ttLease.ptr;
     BridgeDDSLeafCache leafCache(1U << 16);
     BridgeTTStats ttStats;
     BenchmarkBoardProgressContext progress;
@@ -540,8 +594,20 @@ namespace alpha_mu
     progress.nextReportSeconds = 1.0e30;
     SearchExecutionContext context;
     EnableDefaultDecisionPointBridgeSearchControls(context);
+    context.rootWorkers = static_cast<int>(workerBudget);
+    context.leafWorkers = static_cast<int>(workerBudget);
     context.benchmarkProgress = &progress;
     context.ddsLeafCache = &leafCache;
+    if (request.decisionPolicy == ALPHA_MU_DECISION_POLICY_WEIGHTED &&
+        ! information.plausibilityHints.empty())
+    {
+      context.bridgeSearch.allowRootBoundPruning = false;
+    }
+    if (result.hasActualPlayedMove)
+    {
+      context.bridgeSearch.hasSkipRootBoundMove = true;
+      context.bridgeSearch.skipRootBoundMove = result.actualPlayedMove;
+    }
     SetActiveBridgeSearchStats(&result.bridgeSearchStats);
 
     BridgeRootReport bestReport(state.possibleWorlds.count);
@@ -639,10 +705,68 @@ namespace alpha_mu
     const BridgeState actualState = MakeSingleWorldDecisionState(request.deal,
       history);
     const vector<BridgeChild> actualChildren = ExpandBridgeChildren(actualState);
+    vector<int> actualScores(actualChildren.size(), 0);
+    if (! actualChildren.empty())
+    {
+      const int actualRemTricks =
+        RemainingTricksInWorld(actualState, actualState.worlds[0]);
+      if (workerBudget > 1U && actualChildren.size() > 1U && actualRemTricks >= 3)
+      {
+        const size_t actCount = actualChildren.size();
+        const size_t actWorkers = min(actCount, static_cast<size_t>(workerBudget));
+#if defined(__APPLE__) && defined(DDS_THREADS_GCD)
+        const BridgeChild * const actPtr = actualChildren.data();
+        int * const scoresOutPtr = actualScores.data();
+        BridgeDDSLeafCache * const cachePtr = &leafCache;
+        dispatch_apply(actWorkers,
+          dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+          ^(size_t w)
+        {
+          (void) pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+          SearchExecutionContext actCtx;
+          actCtx.ddsThreadId = static_cast<int>(w);
+          actCtx.ddsLeafCache = cachePtr;
+          const size_t begin = (w * actCount) / actWorkers;
+          const size_t end = ((w + 1U) * actCount) / actWorkers;
+          for (size_t i = begin; i < end; i++)
+            scoresOutPtr[i] = ExactBridgeDDSScoreForWorld(actPtr[i].state, 0U, actCtx);
+        });
+#else
+        vector<thread> actThreads;
+        actThreads.reserve(actWorkers);
+        for (size_t w = 0U; w < actWorkers; w++)
+        {
+          actThreads.emplace_back([&, w]()
+          {
+            SearchExecutionContext actCtx;
+            actCtx.ddsThreadId = static_cast<int>(w);
+            actCtx.ddsLeafCache = &leafCache;
+            const size_t begin = (w * actCount) / actWorkers;
+            const size_t end = ((w + 1U) * actCount) / actWorkers;
+            for (size_t i = begin; i < end; i++)
+              actualScores[i] = ExactBridgeDDSScoreForWorld(actualChildren[i].state, 0U, actCtx);
+          });
+        }
+        for (size_t w = 0U; w < actThreads.size(); w++)
+          actThreads[w].join();
+#endif
+      }
+      else
+      {
+        SearchExecutionContext actCtx;
+        actCtx.ddsThreadId = 0;
+        actCtx.ddsLeafCache = &leafCache;
+        for (size_t i = 0U; i < actualChildren.size(); i++)
+        {
+          actualScores[i] = ExactBridgeDDSScoreForWorld(
+            actualChildren[i].state, 0U, actCtx);
+        }
+      }
+    }
+
     for (unsigned i = 0; i < actualChildren.size(); i++)
     {
-      const int score = ExactBridgeDDSScoreForWorld(actualChildren[i].state, 0,
-        context);
+      const int score = actualScores[i];
       if (! result.hasDDSBestMove || score > result.ddsBestScore ||
           (score == result.ddsBestScore &&
            BridgeMoveLess(actualChildren[i].move, result.ddsBestMove)))

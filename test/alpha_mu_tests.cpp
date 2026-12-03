@@ -5701,6 +5701,227 @@ namespace alpha_mu
     }
   }
 
+  static void TestPhase4YBWCRootParallelAndShardedTT()
+  {
+    SetMaxThreads(0);
+    InitZobrist();
+
+    // 1. Strict dominance algebra check.
+    {
+      ParetoFront fHigh(2U);
+      OutcomeVector vHigh(2U);
+      vHigh.valid = WorldMask(2U, 0x3ULL);
+      vHigh.values[0] = 5;
+      vHigh.values[1] = 5;
+      fHigh.Insert(vHigh);
+
+      ParetoFront fEqual(2U);
+      fEqual.Insert(vHigh);
+
+      ParetoFront fLower(2U);
+      OutcomeVector vLower(2U);
+      vLower.valid = WorldMask(2U, 0x3ULL);
+      vLower.values[0] = 5;
+      vLower.values[1] = 4;
+      fLower.Insert(vLower);
+
+      Check(fHigh.DominatesFront(fEqual) && ! fHigh.StrictlyDominatesFront(fEqual),
+        "StrictlyDominatesFront must reject equal fronts while DominatesFront accepts them");
+      Check(fHigh.StrictlyDominatesFront(fLower) && ! fLower.StrictlyDominatesFront(fHigh),
+        "StrictlyDominatesFront must hold iff every vector is dominated with at least one strict inequality");
+    }
+
+    // 2. Runtime ALPHA_MU_TT_MB sizing + 256-shard concurrent TT stress + O(shards) generation Clear().
+    {
+      const char * oldEnv = getenv("ALPHA_MU_TT_MB");
+      const string savedEnv = (oldEnv != nullptr ? string(oldEnv) : string());
+      setenv("ALPHA_MU_TT_MB", "4", 1);
+      Check(ConfiguredAlphaMuTTMB() == 4U,
+        "ConfiguredAlphaMuTTMB must honor ALPHA_MU_TT_MB=4");
+      BridgeTranspositionTable shardedTT(DefaultBridgeTTCapacity());
+      Check(shardedTT.ShardCount() == 256U &&
+            shardedTT.ByteSize() == 4ULL * 1024ULL * 1024ULL,
+        "BridgeTranspositionTable must allocate 256 shards and exact 4 MB bucket buffer when ALPHA_MU_TT_MB=4");
+      if (oldEnv != nullptr)
+        setenv("ALPHA_MU_TT_MB", savedEnv.c_str(), 1);
+      else
+        unsetenv("ALPHA_MU_TT_MB");
+
+      vector<thread> workers;
+      std::atomic<unsigned> corruptions(0U);
+      for (unsigned t = 0U; t < 8U; t++)
+      {
+        workers.emplace_back([&, t]()
+        {
+          for (unsigned iter = 0U; iter < 1500U; iter++)
+          {
+            const unsigned keySlot = (iter % 384U);
+            const unsigned long long h =
+              0x9e3779b97f4a7c15ULL * static_cast<unsigned long long>(keySlot + 1U);
+            const unsigned long long wm = 0xFFULL;
+            ParetoFront f(8U);
+            OutcomeVector v(8U);
+            v.valid = WorldMask(8U, wm);
+            for (unsigned w = 0U; w < 8U; w++)
+              v.values[w] = static_cast<int>((keySlot + w) % 9U);
+            f.Insert(v);
+            const BridgeMove mv(static_cast<int>(keySlot & 3U), 'A');
+            shardedTT.StoreWithMove(h, wm, &f, 3U, TT_BOUND_EXACT, &mv);
+
+            BridgeTTEntry snap;
+            ParetoFront probed(8U);
+            bool hasFront = false;
+            if (shardedTT.ProbeCopy(h, wm, 3U, snap, &probed, &hasFront, nullptr))
+            {
+              if (! hasFront ||
+                  probed.vectors.size() != 1U ||
+                  probed.vectors[0].values[0] != static_cast<int>(keySlot % 9U) ||
+                  snap.bestMoveSuit != static_cast<std::uint8_t>(keySlot & 3U) ||
+                  snap.bestMoveRank != 'A')
+              {
+                corruptions.fetch_add(1U, std::memory_order_relaxed);
+              }
+            }
+            (void) t;
+          }
+        });
+      }
+      for (size_t t = 0U; t < workers.size(); t++)
+        workers[t].join();
+
+      Check(corruptions.load() == 0U && shardedTT.StoredCount() > 0U,
+        "8-thread concurrent StoreWithMove + ProbeCopy stress must produce zero torn entries");
+
+      const unsigned long long probeHash = 0x9e3779b97f4a7c15ULL * 5ULL;
+      shardedTT.Clear();
+      BridgeTTEntry afterClear;
+      ParetoFront clearFront(8U);
+      bool hasAfterClear = false;
+      Check(shardedTT.StoredCount() == 0U &&
+            ! shardedTT.ProbeCopy(probeHash, 0xFFULL, 3U, afterClear, &clearFront, &hasAfterClear),
+        "generation-counter Clear() must invalidate prior entries immediately");
+
+      ParetoFront fresh(8U);
+      OutcomeVector fv(8U);
+      fv.valid = WorldMask(8U, 0xFFULL);
+      fv.values[0] = 7;
+      fresh.Insert(fv);
+      shardedTT.Store(probeHash, 0xFFULL, fresh, 2U, TT_BOUND_EXACT);
+      Check(shardedTT.ProbeCopy(probeHash, 0xFFULL, 2U, afterClear, &clearFront, &hasAfterClear) &&
+            hasAfterClear &&
+            clearFront.vectors.size() == 1U &&
+            clearFront.vectors[0].values[0] == 7,
+        "Store + ProbeCopy after generation-counter Clear() must succeed cleanly");
+    }
+
+    // 3. Deterministic YBWC parity across 1, 2, 4, and 8 workers in both EXACT_TRICKS
+    //    and CONTRACT_TARGET modes, plus ALPHA_MU_PARALLEL_ROOT parity.
+    {
+      HandFileData playData;
+      LoadHandFile(ResolvePath(kAlphaMuPlayHandFile), playData);
+      Check(playData.number >= 1,
+        "Phase 4 test expects hands/alpha_mu_play.txt to contain at least 1 board");
+
+      const dealPBN& board1 = playData.dealList[0];
+      const playTracePBN& trace1 = playData.playList[0];
+      const int declarer1 = (board1.first + 3) % 4;
+      const vector<PlayHistoryEvent> fullHistory1 = ParsePBNPlayHistory(
+        trace1, board1.first, (board1.trump == 4 ? -1 : board1.trump));
+
+      const int workerCounts[4] = { 1, 2, 4, 8 };
+      const AlphaMuObjective objectives[2] =
+      {
+        ALPHA_MU_OBJECTIVE_EXACT_TRICKS,
+        ALPHA_MU_OBJECTIVE_CONTRACT_TARGET
+      };
+
+      for (unsigned objIdx = 0U; objIdx < 2U; objIdx++)
+      {
+        AlphaMuSolveResult baseline;
+        for (unsigned wIdx = 0U; wIdx < 4U; wIdx++)
+        {
+          AlphaMuDecisionPointRequest req;
+          req.deal = board1;
+          req.declarerSeat = declarer1;
+          req.contractLevel = 2;
+          req.playHistory = fullHistory1;
+          req.prefixCards = 28;
+          req.depth = 3;
+          req.maxWorlds = 8U;
+          req.samplingSeed = 11U;
+          req.objective = objectives[objIdx];
+          req.maxWorkers = workerCounts[wIdx];
+
+          const AlphaMuSolveResult cur = SolveAlphaMuDecisionPoint(req);
+          Check(cur.valid && cur.survivingWorldCount == 8U,
+            "Phase 4 multi-worker decision solve must produce a valid 8-world result");
+          if (wIdx == 0U)
+          {
+            baseline = cur;
+          }
+          else
+          {
+            Check(cur.chosenMove == baseline.chosenMove &&
+                  cur.rootFront.ToString() == baseline.rootFront.ToString() &&
+                  fabs(cur.chosenMoveMu - baseline.chosenMoveMu) < 1.0e-9 &&
+                  cur.ddsBestMove == baseline.ddsBestMove &&
+                  cur.ddsBestScore == baseline.ddsBestScore &&
+                  cur.hasActualMoveMu == baseline.hasActualMoveMu &&
+                  fabs(cur.actualMoveMu - baseline.actualMoveMu) < 1.0e-9,
+              "YBWC parallel root search must match 1-worker chosenMove, rootFront, and actualMoveMu across 1, 2, 4, and 8 workers");
+          }
+        }
+      }
+
+      // Verify ALPHA_MU_PARALLEL_ROOT parity on multi-world SearchBridgeState / SearchBridgeStateWithTT.
+      const vector<PlayHistoryEvent> prefix28(
+        fullHistory1.begin(), fullHistory1.begin() + 28);
+      const BridgeState multiState = MakeBridgeStateFromPartialInformation(
+        board1, declarer1, prefix28, 6U, 11U);
+      SearchExecutionContext serialCtx;
+      const ParetoFront serialFront = SearchBridgeState(multiState, 2, serialCtx);
+
+      SearchExecutionContext rootParCtx;
+      rootParCtx.parallelMode = ALPHA_MU_PARALLEL_ROOT;
+      rootParCtx.rootWorkers = 4;
+      const ParetoFront rootParFront = SearchBridgeState(multiState, 2, rootParCtx);
+      Check(serialFront.ToString() == rootParFront.ToString(),
+        "ALPHA_MU_PARALLEL_ROOT SearchBridgeState must match serial SearchBridgeState");
+
+      BridgeTranspositionTable parTT(1U << 14);
+      BridgeTTStats parTTStats;
+      const ParetoFront rootParTTFront = SearchBridgeStateWithTT(
+        multiState, 2, rootParCtx, &parTT, &parTTStats);
+      Check(serialFront.ToString() == rootParTTFront.ToString() && parTTStats.stores > 0ULL,
+        "ALPHA_MU_PARALLEL_ROOT SearchBridgeStateWithTT must match serial SearchBridgeState and populate sharded TT");
+
+      // Verify --workers CLI flag in decision mode.
+      const string exe = GetAlphaMuExecutablePath();
+      if (! exe.empty())
+      {
+        const string outputPath = "/tmp/alpha_mu_phase4_workers_cli.txt";
+        remove(outputPath.c_str());
+        string command;
+        const char * dyldLibraryPath = getenv("DYLD_LIBRARY_PATH");
+        if (dyldLibraryPath != nullptr && *dyldLibraryPath != '\0')
+          command += string("DYLD_LIBRARY_PATH=") + ShellQuote(dyldLibraryPath) + " ";
+        command += ShellQuote(exe) +
+          " decision --deal-pbn " +
+          ShellQuote("N:QJ6.K652.J85.T98 873.J97.AT764.Q4 K5.T83.KQ9.A7652 AT942.AQ4.32.KJ3") +
+          " --leader N --declarer W --contract 2S" +
+          " --play-cards CTC4CACJH8H4HKH9D5DAD9D2S7S5S2SQD8D4DQD3H3HAH6H7C3C8CQC2S3SKSAS6HQH5HJHTCKC9D6C5S4SJS8C6DJ" +
+          " --prefix-cards 32 --depth 2 --max-worlds 8 --seed 7 --objective contract_target --workers 4" +
+          " > " + ShellQuote(outputPath) + " 2>&1";
+        const int cliStatus = system(command.c_str());
+        const string cliOutput = ReadWholeFile(outputPath);
+        remove(outputPath.c_str());
+        Check(cliStatus == 0 &&
+              cliOutput.find("alpha_mu: alpha-mu decision OK") != string::npos,
+          "decision CLI --workers 4 must succeed cleanly");
+      }
+    }
+  }
+
   void TestIterativeDeepeningDepth3()
   {
     // Board 1 from alpha_mu_play.txt with an 8-trick (32-card) prefix,
@@ -6126,6 +6347,7 @@ namespace alpha_mu
        {"Phase 1 binary deal, leaf cache, and parallel leaf parity OK", &TestPhase1BinaryDealLeafCacheAndParallelParity},
        {"Phase 2 FastBridgeState, incremental Zobrist, and NEON fronts OK", &TestPhase2FastBridgeStateAndNEONFronts},
        {"Phase 3 contract-target, card equivalence, and pruning OK", &TestPhase3ContractTargetEquivalenceAndPruning},
+       {"Phase 4 YBWC parallel root, worker budget, and sharded TT OK", &TestPhase4YBWCRootParallelAndShardedTT},
        {"bridge DDS endgame oracle OK", &TestBridgeDDSOracleEndgames},
        {"iterative deepening depth-3 OK", &TestIterativeDeepeningDepth3},
          {"malformed PBN loading rejection OK", &TestLoadPBNBoardRecordRejectsMalformedDeal},

@@ -302,6 +302,40 @@ namespace alpha_mu
     return max(1U, min(availableDDSThreads, preferredCores));
   }
 
+  unsigned ResolveAlphaMuWorkerBudget(
+    const int requestedWorkers,
+    const int baseThreadId)
+  {
+    int effectiveRequested = requestedWorkers;
+    if (effectiveRequested <= 0)
+    {
+      const char * envWorkers = getenv("ALPHA_MU_WORKERS");
+      if (envWorkers != nullptr && *envWorkers != '\0')
+      {
+        const long parsed = strtol(envWorkers, nullptr, 10);
+        if (parsed > 0L)
+          effectiveRequested = static_cast<int>(min(parsed, 64L));
+      }
+    }
+
+    if (effectiveRequested <= 0)
+      return DetectAlphaMuLeafWorkerCount(baseThreadId);
+
+    DDSInfo info;
+    memset(&info, 0, sizeof(info));
+    GetDDSInfo(&info);
+
+    const int configuredThreads = max(1, info.noOfThreads);
+    const int clampedBase = max(0, baseThreadId);
+    if (clampedBase >= configuredThreads)
+      return 1U;
+    const unsigned availableDDSThreads = static_cast<unsigned>(
+      configuredThreads - clampedBase);
+    const unsigned cappedReq = static_cast<unsigned>(
+      min(max(1, effectiveRequested), 64));
+    return max(1U, min(availableDDSThreads, cappedReq));
+  }
+
   void EnableDefaultDecisionPointBridgeSearchControls(
     SearchExecutionContext& context)
   {
@@ -310,8 +344,10 @@ namespace alpha_mu
     if (context.parallelMode == ALPHA_MU_PARALLEL_SERIAL &&
         context.ddsThreadId >= 0)
     {
-      context.leafWorkers = static_cast<int>(
-        DetectAlphaMuLeafWorkerCount(context.ddsThreadId));
+      const int detected = static_cast<int>(
+        ResolveAlphaMuWorkerBudget(0, context.ddsThreadId));
+      context.leafWorkers = detected;
+      context.rootWorkers = detected;
     }
   }
 

@@ -45,6 +45,10 @@
   #include <arm_neon.h>
 #endif
 
+#ifdef __APPLE__
+  #include <os/lock.h>
+#endif
+
 #if __cplusplus >= 201703L
   #define ALPHA_MU_NODISCARD [[nodiscard]]
 #else
@@ -54,6 +58,48 @@
 namespace alpha_mu
 {
   namespace chrono = std::chrono;
+
+  /** @brief Lightweight unfair lock on macOS (~8 ns uncontended, TSan-tracked) with std::mutex fallback. */
+  class AlphaMuSpinLock
+  {
+  public:
+    AlphaMuSpinLock()
+#ifdef __APPLE__
+      : lock_(OS_UNFAIR_LOCK_INIT)
+#else
+      : lock_()
+#endif
+    {
+    }
+
+    AlphaMuSpinLock(const AlphaMuSpinLock&) = delete;
+    AlphaMuSpinLock& operator=(const AlphaMuSpinLock&) = delete;
+
+    void lock()
+    {
+#ifdef __APPLE__
+      os_unfair_lock_lock(&lock_);
+#else
+      lock_.lock();
+#endif
+    }
+
+    void unlock()
+    {
+#ifdef __APPLE__
+      os_unfair_lock_unlock(&lock_);
+#else
+      lock_.unlock();
+#endif
+    }
+
+  private:
+#ifdef __APPLE__
+    os_unfair_lock lock_;
+#else
+    std::mutex lock_;
+#endif
+  };
 
   using std::find;
   using std::istringstream;
@@ -111,9 +157,31 @@ namespace alpha_mu
       equivalentMovesCollapsed(0ULL)
     {
     }
+
+    void Add(const BridgeSearchStats& other)
+    {
+      frontInsertAttempts += other.frontInsertAttempts;
+      frontAcceptedInserts += other.frontAcceptedInserts;
+      frontDominatedRejects += other.frontDominatedRejects;
+      frontDominatedRemoved += other.frontDominatedRemoved;
+      maxMergeCalls += other.maxMergeCalls;
+      minProductCalls += other.minProductCalls;
+      optimisticCompletions += other.optimisticCompletions;
+      earlyAlphaCuts += other.earlyAlphaCuts;
+      deepAlphaCuts += other.deepAlphaCuts;
+      cutOnWinCuts += other.cutOnWinCuts;
+      rootCuts += other.rootCuts;
+      emptyWorldCuts += other.emptyWorldCuts;
+      ttCuts += other.ttCuts;
+      ddsLeafCuts += other.ddsLeafCuts;
+      noMoveLeafCuts += other.noMoveLeafCuts;
+      terminalFronts += other.terminalFronts;
+      equivalentMovesCollapsed += other.equivalentMovesCollapsed;
+    }
   };
 
   void SetActiveBridgeSearchStats(BridgeSearchStats* stats);
+  BridgeSearchStats* GetActiveBridgeSearchStats();
   void NoteFrontInsertAttempt();
   void NoteFrontInsertRejectedByDominance();
   void NoteFrontInsertAccepted(const unsigned removedCount);
@@ -834,6 +902,30 @@ namespace alpha_mu
         for (const auto& existing : vectors)
         {
           if (existing.Dominates(otherVector))
+          {
+            found = true;
+            break;
+          }
+        }
+
+        if (! found)
+          return false;
+      }
+      return true;
+    }
+
+    /** @brief Return whether every vector in @p other is strictly dominated by at least one vector here. */
+    ALPHA_MU_NODISCARD bool StrictlyDominatesFront(const ParetoFront& other) const
+    {
+      if (other.vectors.empty())
+        return ! vectors.empty();
+
+      for (const auto& otherVector : other.vectors)
+      {
+        bool found = false;
+        for (const auto& existing : vectors)
+        {
+          if (existing.Dominates(otherVector) && ! otherVector.Dominates(existing))
           {
             found = true;
             break;
@@ -2149,6 +2241,13 @@ namespace alpha_mu
    * into the real bridge-backed search without overloading unrelated execution
    * state.
    */
+  class BridgeDDSLeafCache;
+  class AlphaMuWorkerPool;
+  class SharedRootFrontBound;
+
+  /**
+   * @brief Stage-1..4 controls for optimization-paper bridge-search pruning and YBWC root bounds.
+   */
   struct BridgeSearchControlContext
   {
     bool enableAncestorCuts;
@@ -2160,6 +2259,12 @@ namespace alpha_mu
     bool requireExactTTFronts;
     bool collapseEquivalentMoves;
     bool enableMoveOrdering;
+    SharedRootFrontBound * sharedRootFront;
+    BridgeMove rootCandidateMove;
+    bool hasRootCandidateMove;
+    bool allowRootBoundPruning;
+    BridgeMove skipRootBoundMove;
+    bool hasSkipRootBoundMove;
 
     BridgeSearchControlContext() :
       enableAncestorCuts(false),
@@ -2170,12 +2275,16 @@ namespace alpha_mu
       optimisticValues(),
       requireExactTTFronts(false),
       collapseEquivalentMoves(true),
-      enableMoveOrdering(true)
+      enableMoveOrdering(true),
+      sharedRootFront(nullptr),
+      rootCandidateMove(),
+      hasRootCandidateMove(false),
+      allowRootBoundPruning(true),
+      skipRootBoundMove(),
+      hasSkipRootBoundMove(false)
     {
     }
   };
-
-  class BridgeDDSLeafCache;
 
   /** @brief Explicit execution context carried through bridge search and DDS leaf calls. */
   struct SearchExecutionContext
@@ -2188,6 +2297,7 @@ namespace alpha_mu
     int leafWorkers;
     BenchmarkBoardProgressContext * benchmarkProgress;
     BridgeDDSLeafCache * ddsLeafCache;
+    AlphaMuWorkerPool * workerPool;
     BridgeSearchControlContext bridgeSearch;
 
     SearchExecutionContext() :
@@ -2199,6 +2309,7 @@ namespace alpha_mu
       leafWorkers(1),
       benchmarkProgress(nullptr),
       ddsLeafCache(nullptr),
+      workerPool(nullptr),
       bridgeSearch()
     {
     }
@@ -2249,6 +2360,12 @@ namespace alpha_mu
   SearchExecutionContext MakeSearchExecutionContext( const int ddsThreadId, BenchmarkBoardProgressContext * benchmarkProgress, const AlphaMuParallelMode parallelMode = ALPHA_MU_PARALLEL_SERIAL, const AlphaMuWorkerBackend workerBackend = ALPHA_MU_WORKER_BACKEND_STL, const int boardWorkers = 1, const int rootWorkers = 1);
   /** @brief Detect the safe performance-core worker count available for multi-world DDS leaf evaluation. */
   unsigned DetectAlphaMuLeafWorkerCount(const int baseThreadId = 0);
+  /** @brief Resolve the unified non-oversubscribing worker budget (0 = auto-detect P-cores / ALPHA_MU_WORKERS). */
+  unsigned ResolveAlphaMuWorkerBudget(const int requestedWorkers = 0, const int baseThreadId = 0);
+  /** @brief Return the runtime-configured BridgeTranspositionTable bucket budget in MB (ALPHA_MU_TT_MB, default 128 MB). */
+  size_t ConfiguredAlphaMuTTMB();
+  /** @brief Convert configured MB budget into 4-way BridgeTranspositionTable entry capacity. */
+  size_t DefaultBridgeTTCapacity();
   /** @brief Enable the Stage 1 bridge-search controls used by the default decision/root-report path. */
   void EnableDefaultDecisionPointBridgeSearchControls(SearchExecutionContext& context);
   /** @brief Clamp benchmark execution options into a future-proof serial-safe baseline. */
@@ -2530,6 +2647,7 @@ namespace alpha_mu
     AlphaMuDecisionPolicy decisionPolicy;
     AlphaMuObjective objective;
     int contractTargetTricks;
+    int maxWorkers;
 
     AlphaMuDecisionPointRequest() :
       deal(),
@@ -2544,7 +2662,8 @@ namespace alpha_mu
       samplingSeed(42U),
       decisionPolicy(ALPHA_MU_DECISION_POLICY_MU),
       objective(ALPHA_MU_OBJECTIVE_EXACT_TRICKS),
-      contractTargetTricks(-1)
+      contractTargetTricks(-1),
+      maxWorkers(0)
     {
       memset(&deal, 0, sizeof(deal));
       informationOverrides.deriveFollowSuitConstraints = true;
@@ -3045,23 +3164,25 @@ namespace alpha_mu
     unsigned long long hash;
     unsigned long long worldMaskBits;
     std::uint32_t frontIndex;
+    std::uint16_t generation;
     std::uint8_t depth;
     TTBoundType boundType;
     std::uint8_t bestMoveSuit;
     char bestMoveRank;
     bool occupied;
-    std::uint8_t pad[7];
+    std::uint8_t pad[5];
 
     BridgeTTEntry() :
       hash(0ULL),
       worldMaskBits(0ULL),
       frontIndex(UINT32_MAX),
+      generation(0U),
       depth(0U),
       boundType(TT_BOUND_EXACT),
       bestMoveSuit(0xFFU),
       bestMoveRank('\0'),
       occupied(false),
-      pad{0U, 0U, 0U, 0U, 0U, 0U, 0U}
+      pad{0U, 0U, 0U, 0U, 0U}
     {
     }
   };
@@ -3080,8 +3201,22 @@ namespace alpha_mu
   class BridgeTranspositionTable
   {
   public:
-    explicit BridgeTranspositionTable(unsigned capacityHint = 1U << 20);
+    static constexpr unsigned kShardCount = 256U;
+
+    explicit BridgeTranspositionTable(size_t capacityHint = DefaultBridgeTTCapacity());
+    ~BridgeTranspositionTable();
+    BridgeTranspositionTable(const BridgeTranspositionTable&) = delete;
+    BridgeTranspositionTable& operator=(const BridgeTranspositionTable&) = delete;
+
     void Clear();
+    bool ProbeCopy(
+      unsigned long long hash,
+      unsigned long long worldMaskBits,
+      std::uint8_t requiredDepth,
+      BridgeTTEntry& entryOut,
+      ParetoFront * frontOut,
+      bool * hasFrontOut = nullptr,
+      unsigned * collisionsOut = nullptr) const;
     const BridgeTTEntry * ProbeEntry(
       unsigned long long hash,
       unsigned long long worldMaskBits) const;
@@ -3092,7 +3227,9 @@ namespace alpha_mu
       TTBoundType requiredBound = TT_BOUND_EXACT) const;
     const ParetoFront& FrontAt(const std::uint32_t frontIndex) const
     {
-      return arena[frontIndex];
+      const unsigned shardIdx = static_cast<unsigned>(frontIndex >> 24U);
+      const size_t localIdx = static_cast<size_t>(frontIndex & 0x00FFFFFFU);
+      return shards[shardIdx].arena[localIdx];
     }
     unsigned CountProbeCollisions(
       unsigned long long hash,
@@ -3110,16 +3247,43 @@ namespace alpha_mu
       const ParetoFront& front,
       std::uint8_t depth = 0U,
       TTBoundType boundType = TT_BOUND_EXACT);
-    unsigned Size() const { return stored; }
-    unsigned Capacity() const { return capacity; }
-    unsigned BucketCount() const { return bucketCount; }
+    unsigned Size() const
+    {
+      return static_cast<unsigned>(stored.load(std::memory_order_relaxed));
+    }
+    size_t StoredCount() const
+    {
+      return stored.load(std::memory_order_relaxed);
+    }
+    unsigned Capacity() const
+    {
+      return static_cast<unsigned>(min(capacity, static_cast<size_t>(UINT32_MAX)));
+    }
+    size_t TotalCapacity() const { return capacity; }
+    unsigned BucketCount() const
+    {
+      return static_cast<unsigned>(min(bucketCount, static_cast<size_t>(UINT32_MAX)));
+    }
+    size_t TotalBucketCount() const { return bucketCount; }
+    size_t ByteSize() const { return bucketByteSize; }
+    unsigned ShardCount() const { return kShardCount; }
+
   private:
-    vector<BridgeTTBucket> buckets;
-    vector<ParetoFront> arena;
-    unsigned capacity;
-    unsigned bucketCount;
-    unsigned bucketMask;
-    unsigned stored;
+    struct alignas(128) Shard
+    {
+      mutable AlphaMuSpinLock lock;
+      vector<ParetoFront> arena;
+    };
+
+    BridgeTTBucket * buckets;
+    size_t bucketByteSize;
+    bool usedVmAllocate;
+    std::array<Shard, kShardCount> shards;
+    size_t capacity;
+    size_t bucketCount;
+    size_t bucketMask;
+    std::uint16_t currentGeneration;
+    std::atomic<size_t> stored;
   };
 
   struct BridgeTTStats
@@ -3216,9 +3380,9 @@ namespace alpha_mu
       }
     };
 
-    struct alignas(64) StripeMutex
+    struct alignas(128) StripeMutex
     {
-      std::mutex mtx;
+      AlphaMuSpinLock mtx;
     };
 
     static constexpr unsigned kStripeCount = 256U;

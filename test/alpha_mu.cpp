@@ -415,6 +415,7 @@ int main(int argc, char ** argv)
 	  unsigned samplingSeed = 42U;
 	  AlphaMuObjective objective = ALPHA_MU_OBJECTIVE_EXACT_TRICKS;
 	  int contractTargetTricks = -1;
+	  int maxWorkers = 0;
 	  for (int a = 4; a < argc - 1; a++)
 	  {
 		const string flag(argv[a]);
@@ -445,6 +446,11 @@ int main(int argc, char ** argv)
 			  contractTargetTricks >= 0,
 			"solve target should be a non-negative integer");
 		}
+		else if (flag == "--workers")
+		{
+		  Check(TryParseIntArgument(argv[a + 1], maxWorkers) && maxWorkers >= 0,
+			"solve workers should be a non-negative integer");
+		}
 	  }
 
 	  HandFileData data;
@@ -472,6 +478,7 @@ int main(int argc, char ** argv)
 	  request.samplingSeed = samplingSeed;
 	  request.objective = objective;
 	  request.contractTargetTricks = contractTargetTricks;
+	  request.maxWorkers = maxWorkers;
 	  const AlphaMuSolveResult result = SolveAlphaMuDecisionPoint(request);
 
 	  ReportAlphaMuSolveResult(result);
@@ -567,6 +574,12 @@ int main(int argc, char ** argv)
 		  Check(TryParseIntArgument(value.c_str(), request.contractTargetTricks) &&
 			  request.contractTargetTricks >= 0,
 			"decision target should be a non-negative integer");
+		}
+		else if (flag == "--workers")
+		{
+		  Check(TryParseIntArgument(value.c_str(), request.maxWorkers) &&
+			  request.maxWorkers >= 0,
+			"decision workers should be a non-negative integer");
 		}
 		else if (flag == "--constraint")
 		  request.informationOverrides.biddingConstraints.push_back(
