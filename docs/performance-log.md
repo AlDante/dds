@@ -12,6 +12,50 @@ _Entries that include a `Timing stabilization` section use warmup runs plus adap
 
 _If an entry includes `Graph outliers`, those workload values remain recorded below but are shown as hollow X markers and excluded from the corresponding trend line in the graph._
 
+## 2026-12-03 — Alpha-Mu M1 Max Phase 5 (DDS 64-slot `DealTableSlot`/`slotAggr` cache, 32-byte `relRanksType`, 128B `distHashType` alignment & prefetch, GCD world pipeline, NEON `MakeBinary` & automated PGO + Full LTO)
+
+- Captured artifacts:
+  - `test/build/full_alpha_mu_runs/20261203-145212/summary.md` (Standard Release: `-O3 -flto=full -mcpu=apple-m1`)
+  - `test/build/full_alpha_mu_runs/20261203-145224/summary.md` (PGO + Full LTO: `make pgo-alpha-mu`)
+- Platform: Apple M1 Max macOS host (`8` P-cores + `2` E-cores, `32 GB` unified RAM), `arm64`, Apple clang, C++17 (`-O3 -flto=full -mcpu=apple-m1` + `-fprofile-instr-use`)
+- Profiling diagnosis (`sample` + PMU counters on post-Phase-4 `alpha_mu` workload):
+  - **Finding 1 (DDS per-leaf table rebuild & TT reset churn):** On multi-world Alpha-Mu leaves, `SolveBoardInternal` saw differing `suit[h][s]` across worlds on the same worker thread, repeatedly rebuilding `8,192`-entry `rel[8192]` (`960 KB`) and `TransTableL::aggr[8192]` (`64 KB`) tables via `SetDealTables()` + `TransTableL::Init()` and triggering unnecessary `ResetMemory(RESET_NEW_DEAL)` sweeps.
+  - **Finding 2 (World generation bottleneck — >75% of shallow-depth runtime):** `ConstructHistoryDerivedWorldsRec` and `BuildDecisionWorldPipeline` performed single-threaded constraint checks, full string canonicalization, and sorting across `184,756` candidate worlds (~`0.61–0.85 s`).
+- Changes implemented and verified:
+  - **Compact 32-Byte `relRanksType` & Fast `SetDealTables` (`src/dds.h`, `src/Init.cpp`):** Shrunk `relRanksType` from `120 B` (`absRank[15][4]`) to `32 B` (`absRank[4][4]`, power-of-2 stride for the 3 top relative ranks actually queried by DDS), cutting `rel[8192]` from `960 KB` to `256 KB` (fitting inside M1 Max L2 cache) and eliminating the inner $O(\text{weight})$ shift loop in `SetDealTables()`.
+  - **64-Slot Per-World Lookup Cache & Cross-Leaf TT Retention (`src/Memory.h`, `src/Init.h`, `src/Init.cpp`, `src/SolverIF.cpp`, `src/TransTable.h`, `src/TransTableL.h`, `src/TransTableL.cpp`):** Added 64-slot LRU `ThreadData::DealTableSlot` (`SelectOrBuildDealTables`) paired with `TransTableL::slotAggr[64]` (`InitAndBindSlot` / `BindSlot`) so switching among up to `64` Alpha-Mu worlds binds prebuilt `rel` and `aggr` tables via $O(1)$ pointer swaps, while `SolveBoardInternal` retains `TransTableL` entries whenever `sameWorldDeal || (sameCards * 2 >= cardCount)` and `prevWasMidTrick == isMidTrick`.
+  - **128-Byte Cache-Line-Aligned `TransTableL::distHashType` & Prefetch (`src/TransTableL.h`, `src/TransTableL.cpp`):** Aligned `distHashType` (`alignas(128)`) and `TTroot` bucket arrays to 128-byte M1 Max L2 cache lines and added `__builtin_prefetch` on `TTroot` buckets prior to linear distribution scan.
+  - **GCD Parallel World Pipeline & NEON `OutcomeVector::MakeBinary` (`src/alpha_mu_worlds.cpp`, `src/alpha_mu_core.h`, `src/alpha_mu_bridge.cpp`, `src/alpha_mu_support.cpp`, `src/alpha_mu_decision.cpp`):** Pre-filtered `activePruningConstraints`, eliminated redundant string copies in `ConstructHistoryDerivedWorldsRec`, parallelized `BuildDecisionWorldPipeline` across M1 Max P-cores via GCD (`dispatch_apply` with `QOS_CLASS_USER_INITIATED`, cutting `184,756`-world pipeline time to **`0.223 s`**), and vectorized `OutcomeVector::MakeBinary` using ARM64 NEON `vcgeq_u8` + pairwise bitmask reduction.
+  - **Automated PGO + Full LTO Pipeline (`Makefile`, `src/Makefile`, `test/Makefiles/Makefile_Mac_clang`, `test/full_alpha_mu_benchmark.py --pgo`):** Enabled `-flto=full` across `libdds.so` and `alpha_mu` and added single-command `make pgo-alpha-mu` (`build-pgo-generate` training across `EXACT_TRICKS` + `CONTRACT_TARGET` + `benchmark_alpha` + `dtest`, `xcrun llvm-profdata merge`, clean `build-pgo-use` rebuild to avoid LTO `ProfileSummary` conflicts, and automatic `regression_api` verification).
+- Verification gates:
+  - `make check` and full **99-test** `./build/alpha_mu` + `./build-pgo-use/alpha_mu` suites (including `TestPhase5DDSMultiWorldSlotCacheAndPipeline`): PASS (`mismatches=0`)
+  - Sanitizers (`asan-check`, `ubsan-check`, `tsan-check` + full 99-test `alpha_mu` suite and 8-worker `solve` under ASan, UBSan, and TSan): PASS (0 errors, 0 data races)
+
+### Frozen Full Alpha-Mu Benchmark (`5` repeats, subprocess wall-clock)
+
+| Case | Baseline (`ccf40d3`) (s) | Phase 4 (s) | Phase 5 Standard median (s) | Phase 5 PGO median (s) | PGO min (s) | Speedup vs Baseline | Speedup vs Phase 4 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `play_board1_depth2_w32` (`exact_tricks`) | `0.051803` | `0.009231` | `0.009043` | **`0.009251`** | **`0.008359`** | **5.60x** (`6.20x` min) | `1.00x` |
+| `play_board3_depth2_w32` (`exact_tricks`) | `22.392190` | `0.858459` | `0.304752` | **`0.298699`** | **`0.293688`** | **74.97x** | **2.87x** |
+
+### Multi-Depth & Wide-World Alpha-Mu Scaling Ladder (`hands/alpha_mu_play.txt` Board 3, `184,756` raw worlds, PGO + Full LTO)
+
+| Workload | Baseline (`ccf40d3`) | Phase 4 | Phase 5 PGO (`total_s`) | World-gen (`s`) | Search (`s`) | Bridge (`s`) | DDS Leaves (`s`) | Instructions | Cycles (IPC) | Speedup vs Baseline / Phase 4 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `d=2, W=32` `EXACT` (`w=1`) | `22.392 s` (`17.02 s` search) | `0.946 s` (`0.247 s` search) | **`0.270 s`** | **`0.223 s`** | **`0.045 s`** | `0.016 s` | **`0.029 s`** | `3.15B` | `0.97B` (`3.24`) | **82.9x total / 375.7x search** (`5.45x` search vs P4) |
+| `d=2, W=32` `EXACT` (`w=8`) | `22.392 s` | `0.858 s` (`0.246 s` search) | **`0.283 s`** | `0.231 s` | **`0.051 s`** | `0.016 s` | **`0.035 s`** | `3.61B` | `1.25B` (`2.89`) | **79.2x total / 333.7x search** (`4.82x` search vs P4) |
+| `d=2, W=32` `CONTRACT=9` (`w=8`) | `22.392 s` | `0.757 s` (`0.150 s` search) | **`0.270 s`** | `0.231 s` | **`0.036 s`** | `0.015 s` | **`0.021 s`** | `3.15B` | `1.08B` (`2.92`) | **82.9x total / 467.6x search** (`4.11x` search vs P4) |
+| `d=3, W=64` `EXACT` (`w=8`) | >60 s | — | **`0.361 s`** | `0.231 s` | **`0.128 s`** | `0.049 s` | **`0.079 s`** | `5.04B` | `1.79B` (`2.82`) | Sub-400ms 64-world 12-ply exact search |
+| `d=3, W=64` `CONTRACT=9` (`w=8`) | >60 s | — | **`0.331 s`** | `0.234 s` | **`0.094 s`** | `0.042 s` | **`0.052 s`** | `3.92B` | `1.42B` (`2.77`) | Sub-350ms 64-world 12-ply contract search |
+| `d=4, W=64` `EXACT` (`w=8`) | >120 s (timeout) | `2.078 s` (`1.255 s` search, `1.119 s` DDS) | **`0.440 s`** | `0.236 s` | **`0.203 s`** | `0.116 s` | **`0.087 s`** | **`6.12B`** (−73.5%) | **`1.98B`** (`3.08`) | **>270x vs Baseline; 4.72x total / 6.17x search / 12.87x DDS vs P4** |
+| `d=4, W=64` `CONTRACT=9` (`w=8`) | >120 s (timeout) | `1.545 s` (`0.726 s` search, `0.625 s` DDS) | **`0.363 s`** | `0.232 s` | **`0.129 s`** | `0.091 s` | **`0.038 s`** | **`4.27B`** | **`1.34B`** (`3.18`) | **>330x vs Baseline; 4.26x total / 5.62x search / 16.4x DDS vs P4** |
+| `d=5, W=64` `CONTRACT=9` (`w=8`) | infeasible | `4.467 s` (`3.635 s` search, `2.949 s` DDS) | **`1.300 s`** | `0.238 s` | **`1.060 s`** | `0.744 s` | **`0.316 s`** | **`16.20B`** (−70.9%) | **`4.16B`** (**`3.89` IPC**) | **3.44x total / 3.43x search / 9.32x DDS vs P4** (`65.6%` TT hit rate) |
+| `d=6, W=64` `CONTRACT=9` (`w=8`) | infeasible | infeasible | **`6.226 s`** | `0.234 s` | **`5.989 s`** | `4.115 s` | **`1.874 s`** | `69.33B` | `18.95B` (`3.66` IPC) | **24-ply (6 full tricks), 64 worlds, `8.53M` TT probes (`60.3%` hit), `739 MB` RSS** |
+
+- Pure DDS double-dummy batch verification (`dtest -f ../hands/list100.txt -s solve`, 100 boards):
+  - Standard Release (`-O3 -flto=full -mcpu=apple-m1`): `0.59 s` min (`0.67 s` median), `24.29B` instructions, `8.72B` cycles.
+  - PGO + Full LTO (`build-pgo-use/dtest`): **`0.53 s` min** (`0.62 s` median), **`20.98B` instructions (−13.6%)**, **`8.04B` cycles (−7.7%)**.
+
 ## 2026-12-03 — Alpha-Mu M1 Max Phase 4 (256-shard `os_unfair_lock` TT, Young Brothers Wait parallel root search, shared root Pareto-front alpha-cuts, unified P-core worker pool & 32 GB RAM tuning)
 
 - Captured artifacts:

@@ -223,13 +223,19 @@ struct absRankType // 2 bytes
 /**
  * @brief Relative-rank lookup table for one aggregate 13-bit suit holding.
  *
- * This lets the move generator convert between compact aggregate rank patterns
- * and seat-specific ownership without rebuilding the mapping repeatedly.
+ * DDS search, move-weighting, QuickTricks, and LaterTricks only ever query
+ * the top three relative ranks (`absRank[1]`, `absRank[2]`, `absRank[3]`).
+ * Sizing `absRank` to `[4][DDS_SUITS]` (32 bytes, power-of-2 stride) shrinks
+ * the 8192-entry table from 960 KB to 256 KB and eliminates the O(weight)
+ * shift loop in `SetDealTables()`.
  */
-struct relRanksType // 120 bytes
+struct relRanksType // 32 bytes
 {
-  absRankType absRank[15][DDS_SUITS];
+  absRankType absRank[4][DDS_SUITS];
 };
+
+static_assert(sizeof(absRankType) == 2, "absRankType must be 2 bytes");
+static_assert(sizeof(relRanksType) == 32, "relRanksType must be 32 bytes");
 
 /**
  * @brief Serialises API calls that use the process-wide run state

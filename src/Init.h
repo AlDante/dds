@@ -18,6 +18,11 @@ void SetDeal(ThreadData * thrp);
 
 void SetDealTables(ThreadData * thrp);
 
+bool SelectOrBuildDealTables(
+  ThreadData * thrp,
+  const int handRelFirst,
+  const int cardCount);
+
 void InitWinners(
   const deal& dl,
   pos& posPoint,

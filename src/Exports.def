@@ -60,5 +60,9 @@ EXPORTS
    AnalyseAllPlaysBin@16 = AnalyseAllPlaysBin
    AnalyseAllPlaysPBN
    AnalyseAllPlaysPBN16 = AnalyseAllPlaysPBN
+   AlphaMuInitDecisionRequestPBN
+   AlphaMuSolveDecisionPBN
+   AlphaMuRecommendPlayPBN
+   AlphaMuRecommendPlayPBNFile
    
    

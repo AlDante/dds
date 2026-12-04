@@ -224,6 +224,7 @@ def main() -> int:
         help="Optional output directory. Defaults to test/build/full_alpha_mu_runs/<timestamp>/.",
     )
     parser.add_argument("--skip-build", action="store_true", help="Skip rebuilding alpha_mu before benchmarking.")
+    parser.add_argument("--pgo", action="store_true", help="Benchmark the PGO build (build-pgo-use/alpha_mu).")
     args = parser.parse_args()
 
     if args.repeats <= 0:
@@ -238,12 +239,19 @@ def main() -> int:
     output_dir.mkdir(parents=True, exist_ok=True)
 
     test_dir = root / "test"
+    dds_subdir = "build-pgo-use" if args.pgo else "build"
+    alpha_mu_bin = "./build-pgo-use/alpha_mu" if args.pgo else "./build/alpha_mu"
     run_env = os.environ.copy()
-    run_env["DYLD_LIBRARY_PATH"] = str(root / "src" / "build")
+    run_env["DYLD_LIBRARY_PATH"] = str(root / "src" / dds_subdir)
 
     build_results: list[dict[str, Any]] = []
     if not args.skip_build:
-        for index, (name, command, cwd) in enumerate(build_steps(root), start=1):
+        steps = (
+            [("pgo_alpha_mu", ["make", "-j8", "pgo-alpha-mu"], root)]
+            if args.pgo
+            else build_steps(root)
+        )
+        for index, (name, command, cwd) in enumerate(steps, start=1):
             result = run_command(command, cwd)
             result["name"] = name
             build_results.append(result)
@@ -256,7 +264,7 @@ def main() -> int:
     for case_index, case in enumerate(DEFAULT_CASES, start=len(build_results) + 1):
         runs: list[dict[str, Any]] = []
         command = [
-            "./build/alpha_mu",
+            alpha_mu_bin,
             "solve",
             case["hand_file"],
             str(case["board"]),

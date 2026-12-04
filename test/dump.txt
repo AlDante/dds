@@ -2,7 +2,7 @@ Error code=-19
 
 Deal data:
 trump=S
-first=`
+first=4 (invalid)
 index1=0 index2=0 remainCards=6208
 index1=0 index2=1 remainCards=8292
 index1=0 index2=2 remainCards=2336

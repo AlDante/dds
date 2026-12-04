@@ -16,6 +16,7 @@
 #define DDS_TRANSTABLEL_H
 
 #include <fstream>
+#include <memory>
 #include <vector>
 #include <string>
 
@@ -82,8 +83,8 @@ class TransTableL: public TransTable
       long long key;
     };
 
-    /** @brief Small hash bucket of distribution entries. */
-    struct distHashType // 520 bytes when DISTS_PER_ENTRY == 32
+    /** @brief Small hash bucket of distribution entries (128-byte cache-line aligned on M1 Max). */
+    struct alignas(128) distHashType
     {
       int nextNo;
       int nextWriteNo;
@@ -142,14 +143,23 @@ class TransTableL: public TransTable
 
     pageStatsType pageStats;
 
-    // aggr is constant for a given hand.
-    aggrType aggr[8192]; // 64 KB
+    static constexpr unsigned kMaxAggrSlots = 256U;
+
+    // aggr points to the active 8192-entry table (either defaultAggr or a cached slot).
+    aggrType defaultAggr[8192];
+    std::unique_ptr<aggrType[]> slotAggr[kMaxAggrSlots];
+    aggrType * aggr;
+
+    void BuildAggrTable(
+      aggrType * targetAggr,
+      const int handLookup[][15]);
 
     // This is the real transposition table.
     // The last index is the hash.
     // 6240 KB with above assumptions
     // distHashType TTroot[TT_TRICKS][DDS_HANDS][256];
     distHashType * TTroot[TT_TRICKS][DDS_HANDS];
+    void * TTrootRaw[TT_TRICKS][DDS_HANDS];
 
     // It is useful to remember the last block we looked at.
     winBlockType * lastBlockSeen[TT_TRICKS][DDS_HANDS];
@@ -301,6 +311,16 @@ class TransTableL: public TransTable
     ~TransTableL();
 
     void Init(const int handLookup[][15]) override;
+
+    bool SupportsSlotCache() const override { return true; }
+
+    void InitAndBindSlot(
+      const unsigned slot,
+      const int handLookup[][15]) override;
+
+    void BindSlot(const unsigned slot) override;
+
+    void InitUncached(const int handLookup[][15]) override;
 
     void SetMemoryDefault(const int megabytes) override;
 

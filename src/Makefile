@@ -103,7 +103,8 @@ WARN_FLAGS	= 		\
 	-Wno-long-long		\
 	-Wno-format
 
-RELEASE_OPT_FLAGS	= -O3 -flto $(M1_MAX_RELEASE_FLAGS)
+LTO_FLAG		?= -flto=full
+RELEASE_OPT_FLAGS	= -O3 $(LTO_FLAG) $(M1_MAX_RELEASE_FLAGS)
 PROFILE_OPT_FLAGS	= -O2 -g -fno-omit-frame-pointer
 
 ifeq ($(PROFILE_BUILD),1)
@@ -127,7 +128,7 @@ CXX_STD		?=	c++17
 EXTRA_COMPILE_FLAGS ?=
 EXTRA_LINK_FLAGS ?=
 
-COMPILE_FLAGS	= -fPIC $(OPT_FLAGS) $(M1_MAX_ARCH_FLAGS) -std=$(CXX_STD) \
+COMPILE_FLAGS	= -fPIC $(OPT_FLAGS) $(M1_MAX_ARCH_FLAGS) -std=$(CXX_STD) -I../include \
 		$(WARN_FLAGS) 	\
 		$(DDS_BEHAVIOR) $(THREAD_COMPILE) $(THREADING) $(EXTRA_COMPILE_FLAGS)
 
@@ -135,6 +136,8 @@ DLLBASE		= dds
 
 LINK_FLAGS	=		\
 	-shared			\
+	-Wl,-install_name,@rpath/lib$(DLLBASE).so \
+	$(OPT_FLAGS) $(M1_MAX_ARCH_FLAGS) \
 	$(THREAD_LINK)		\
 	$(PGO_LINK_FLAGS)	\
 	$(M1_MAX_LINK_FLAGS)	\
@@ -149,10 +152,37 @@ LEGACY_SHARED_LIB = lib$(DLLBASE).so
 O_FILES 	= $(addprefix $(OBJ_DIR)/,$(subst .cpp,.o,$(SOURCE_FILES)))
 DEP_FILES	= $(subst .o,.d,$(O_FILES))
 
+ALPHAMU_CLI_SOURCES = \
+	alpha_mu_support.cpp \
+	alpha_mu_front.cpp \
+	alpha_mu_worlds.cpp \
+	alpha_mu_bridge.cpp \
+	alpha_mu_core.cpp \
+	alpha_mu_decision.cpp \
+	alpha_mu_reporting.cpp \
+	alpha_mu_main.cpp
+
+ALPHAMU_CLI_OBJS = $(addprefix $(OBJ_DIR)/,$(subst .cpp,.o,$(ALPHAMU_CLI_SOURCES)))
+ALPHAMU_CLI_DEPS = $(subst .o,.d,$(ALPHAMU_CLI_OBJS))
+ALPHAMU_CLI_BIN  = $(BUILD_DIR)/alpha_mu
+PROD_ALPHA_MU_OUT ?= ../build/alpha_mu
+
+ALPHAMU_CLI_LINK_FLAGS = \
+	$(OPT_FLAGS) $(M1_MAX_ARCH_FLAGS) \
+	$(THREAD_LINK) $(PGO_LINK_FLAGS) $(M1_MAX_LINK_FLAGS) $(EXTRA_LINK_FLAGS) \
+	-L$(BUILD_DIR) -l$(DLLBASE) \
+	-Wl,-rpath,@loader_path -Wl,-rpath,@loader_path/../src/$(BUILD_DIR)
 
 macos:	$(O_FILES)
 	@rm -f $(SHARED_LIB)
 	$(CC) -o $(SHARED_LIB) $(O_FILES) $(LINK_FLAGS)
+
+alpha_mu_cli: macos $(ALPHAMU_CLI_OBJS)
+	$(CC) -o $(ALPHAMU_CLI_BIN) $(ALPHAMU_CLI_OBJS) $(ALPHAMU_CLI_LINK_FLAGS)
+	@if [ "$(BUILD_DIR)" = "build" ]; then \
+		mkdir -p $(dir $(PROD_ALPHA_MU_OUT)); \
+		cp $(ALPHAMU_CLI_BIN) $(PROD_ALPHA_MU_OUT); \
+	fi
 
 macos_profile:
 	$(MAKE) PROFILE_BUILD=1 macos
@@ -188,5 +218,5 @@ install:
 	cp $(SHARED_LIB) ../test
 	cp $(SHARED_LIB) ../examples
 
--include $(DEP_FILES)
+-include $(DEP_FILES) $(ALPHAMU_CLI_DEPS)
 

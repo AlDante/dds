@@ -15,6 +15,9 @@
 #ifndef DDS_MEMORY_H
 #define DDS_MEMORY_H
 
+#include <cstdint>
+#include <cstring>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -73,6 +76,22 @@ struct WinnersType
  */
 struct ThreadData
 {
+  static constexpr unsigned kDealTableCacheSlots = 64U;
+
+  /** @brief Cached per-world relative-rank lookup slot for fast multi-world reuse. */
+  struct DealTableSlot
+  {
+    unsigned short int tableSuit[DDS_HANDS][DDS_SUITS];
+    std::uint64_t lruTick;
+    std::unique_ptr<relRanksType[]> rel;
+    bool valid;
+
+    DealTableSlot() : lruTick(0ULL), rel(), valid(false)
+    {
+      std::memset(tableSuit, 0, sizeof(tableSuit));
+    }
+  };
+
   int nodeTypeStore[DDS_HANDS];
   int iniDepth;
   bool val;
@@ -92,13 +111,69 @@ struct ThreadData
   int nodes;
   int trickNodes;
 
-  // Constant for a given hand.
-  // 960 KB
-  relRanksType rel[8192];
+  // Active relative-rank table pointer (either defaultRel or a cached DealTableSlot).
+  relRanksType * rel;
+  // Uncached/default relative-rank storage (256 KB).
+  relRanksType defaultRel[8192];
+
+  DealTableSlot dealSlots[kDealTableCacheSlots];
+  int activeDealSlot;
+  unsigned dealSlotCount;
+  std::uint64_t dealSlotClock;
+  unsigned short int prevSuit[DDS_HANDS][DDS_SUITS];
+  bool hasPrevSuit;
+  bool prevWasMidTrick;
 
   TransTable * transTable;
 
   Moves moves;
+
+  ThreadData() :
+    iniDepth(0),
+    val(false),
+    trump(-1),
+    analysisFlag(false),
+    memUsed(0.0),
+    nodes(0),
+    trickNodes(0),
+    rel(defaultRel),
+    activeDealSlot(-1),
+    dealSlotCount(0U),
+    dealSlotClock(0ULL),
+    hasPrevSuit(false),
+    prevWasMidTrick(false),
+    transTable(nullptr)
+  {
+    std::memset(nodeTypeStore, 0, sizeof(nodeTypeStore));
+    std::memset(suit, 0, sizeof(suit));
+    std::memset(&lookAheadPos, 0, sizeof(lookAheadPos));
+    std::memset(lowestWin, 0, sizeof(lowestWin));
+    std::memset(winners, 0, sizeof(winners));
+    std::memset(forbiddenMoves, 0, sizeof(forbiddenMoves));
+    std::memset(bestMove, 0, sizeof(bestMove));
+    std::memset(bestMoveTT, 0, sizeof(bestMoveTT));
+    std::memset(defaultRel, 0, sizeof(defaultRel));
+    std::memset(prevSuit, 0, sizeof(prevSuit));
+  }
+
+  ThreadData(const ThreadData&) = delete;
+  ThreadData& operator=(const ThreadData&) = delete;
+
+  void ClearDealTableCache()
+  {
+    for (unsigned i = 0U; i < dealSlotCount; i++)
+    {
+      dealSlots[i].rel.reset();
+      dealSlots[i].valid = false;
+      dealSlots[i].lruTick = 0ULL;
+    }
+    activeDealSlot = -1;
+    dealSlotCount = 0U;
+    dealSlotClock = 0ULL;
+    hasPrevSuit = false;
+    prevWasMidTrick = false;
+    rel = defaultRel;
+  }
 
 #ifdef DDS_TOP_LEVEL
   File fileTopLevel;

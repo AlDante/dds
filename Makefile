@@ -1,7 +1,8 @@
 .PHONY: docs profile profile-clean check api-check instrumented-build instrumented-check \
 	asan-build asan-check ubsan-build ubsan-check tsan-build tsan-check \
 	check-slow perf-build perf-check perf-bench perf apple-backend-compare \
-	coverage-build coverage-check coverage-report
+	coverage-build coverage-check coverage-report \
+	pgo-alpha-mu pgo-clean alpha_mu
 
 # ---------- Documentation ----------
 
@@ -64,8 +65,11 @@ COV_HANDS          = ../hands/list1.txt
 LLVM_COV           = xcrun llvm-cov
 LLVM_PROFDATA      = xcrun llvm-profdata
 
+alpha_mu:
+	$(MAKE) -C src alpha_mu_cli
+
 perf-build:
-	$(MAKE) -C src macos
+	$(MAKE) -C src alpha_mu_cli
 	$(MAKE) -C test -f Makefiles/Makefile_Mac_clang dtest regression_api alpha_mu
 
 api-check: check
@@ -168,6 +172,52 @@ coverage-report: coverage-check
 		-instr-profile=$(COV_DIR)/all.profdata -format=html -output-dir=$(COV_DIR)/html \
 		-ignore-filename-regex='(test|include)/' src/*.cpp
 	@echo "HTML report: $(COV_DIR)/html/index.html"
+
+PGO_PROFILE_DIR    = src/build-pgo-generate/pgo-data
+PGO_PROFILE_DATA   = $(CURDIR)/$(PGO_PROFILE_DIR)/default.profdata
+
+# ---------- Alpha-Mu + DDS Automated PGO + Full LTO ----------
+#
+# Usage:
+#   make pgo-alpha-mu  -- instrument, train on alpha_mu_play.txt + list9.txt +
+#                         list10.txt (CONTRACT_TARGET + EXACT_TRICKS), merge
+#                         with xcrun llvm-profdata, rebuild with
+#                         -fprofile-instr-use + -flto=full + -mcpu=apple-m1,
+#                         and verify regression_api + alpha_mu.
+#   make pgo-clean     -- remove PGO build directories and profile data.
+
+pgo-alpha-mu:
+	@echo "=== [1/4] Building PGO-instrumented libdds.so + alpha_mu (-fprofile-instr-generate -flto=full -mcpu=apple-m1) ==="
+	$(MAKE) -C src PGO_MODE=generate macos
+	$(MAKE) -C test -f Makefiles/Makefile_Mac_clang PGO_MODE=generate dtest regression_api alpha_mu
+	@echo "=== [2/4] Training PGO profile on Alpha-Mu (EXACT_TRICKS + CONTRACT_TARGET) and DDS workloads ==="
+	@mkdir -p $(PGO_PROFILE_DIR)
+	rm -f $(PGO_PROFILE_DIR)/*.profraw $(PGO_PROFILE_DATA)
+	cd test && LLVM_PROFILE_FILE="$(CURDIR)/$(PGO_PROFILE_DIR)/am-b1-ex-%p-%m.profraw" \
+		./build-pgo-generate/alpha_mu solve ../hands/alpha_mu_play.txt 1 3 32 --workers 8 >/dev/null
+	cd test && LLVM_PROFILE_FILE="$(CURDIR)/$(PGO_PROFILE_DIR)/am-b1-ct-%p-%m.profraw" \
+		./build-pgo-generate/alpha_mu solve ../hands/alpha_mu_play.txt 1 3 32 --objective contract --target 7 --workers 8 >/dev/null
+	cd test && LLVM_PROFILE_FILE="$(CURDIR)/$(PGO_PROFILE_DIR)/am-b2-ex-%p-%m.profraw" \
+		./build-pgo-generate/alpha_mu solve ../hands/alpha_mu_play.txt 2 3 32 --workers 8 >/dev/null
+	cd test && LLVM_PROFILE_FILE="$(CURDIR)/$(PGO_PROFILE_DIR)/am-b3-ex-%p-%m.profraw" \
+		./build-pgo-generate/alpha_mu solve ../hands/alpha_mu_play.txt 3 3 32 --workers 8 >/dev/null
+	cd test && LLVM_PROFILE_FILE="$(CURDIR)/$(PGO_PROFILE_DIR)/am-b3-ct-%p-%m.profraw" \
+		./build-pgo-generate/alpha_mu solve ../hands/alpha_mu_play.txt 3 4 32 --objective contract --target 9 --workers 8 >/dev/null
+	cd test && LLVM_PROFILE_FILE="$(CURDIR)/$(PGO_PROFILE_DIR)/am-list9-%p-%m.profraw" \
+		./build-pgo-generate/alpha_mu benchmark_alpha ../hands/list9.txt 2 0 --parallel board --board-workers 8 >/dev/null
+	cd test && LLVM_PROFILE_FILE="$(CURDIR)/$(PGO_PROFILE_DIR)/dds-list10-%p-%m.profraw" \
+		./build-pgo-generate/dtest -f ../hands/list10.txt -s solve >/dev/null
+	@echo "=== [3/4] Merging raw PGO profiles with $(LLVM_PROFDATA) ==="
+	$(LLVM_PROFDATA) merge -output=$(PGO_PROFILE_DATA) $(PGO_PROFILE_DIR)/*.profraw
+	@echo "=== [4/4] Rebuilding PGO-optimized libdds.so + alpha_mu (-fprofile-instr-use -flto=full -mcpu=apple-m1) ==="
+	rm -rf src/build-pgo-use test/build-pgo-use
+	$(MAKE) -C src PGO_MODE=use PGO_PROFILE_DATA="$(PGO_PROFILE_DATA)" alpha_mu_cli
+	$(MAKE) -C test -f Makefiles/Makefile_Mac_clang PGO_MODE=use PGO_PROFILE_DATA="$(PGO_PROFILE_DATA)" dtest regression_api alpha_mu
+	@echo "=== Verifying PGO build correctness (regression_api list10) ==="
+	cd test && ./build-pgo-use/regression_api ../hands/list10.txt
+
+pgo-clean:
+	rm -rf src/build-pgo-generate src/build-pgo-use test/build-pgo-generate test/build-pgo-use
 
 perf-check: check
 	@echo "=== Correctness: dtest solve list10 ==="

@@ -26,6 +26,7 @@ Memory::~Memory()
 
 void Memory::ReturnThread(const unsigned thrId)
 {
+  memory[thrId]->ClearDealTableCache();
   memory[thrId]->transTable->ReturnAllMemory();
   memory[thrId]->memUsed = Memory::MemoryInUseMB(thrId);
 }

@@ -36,7 +36,14 @@ SCHEDULER	= -DDDS_SCHEDULER
 # All that matters from no. 2 and no. 3 is the following.  Here you
 # can add $(SMALL_MEMORY) etc.
 
+HOST_ARCH	:= $(shell uname -m 2>/dev/null)
+ifeq ($(HOST_ARCH),arm64)
+DDS_BEHAVIOR	= -DDDS_TARGET_APPLE_M1_MAX
+ARCH_FLAGS	= -mcpu=apple-m1 -mtune=apple-m1
+else
 DDS_BEHAVIOR	=
+ARCH_FLAGS	= -mtune=generic
+endif
 
 # ----------------------- OFTEN OK    ------------------------------
 
@@ -76,7 +83,7 @@ WARN_FLAGS	= 		\
 	-Wno-long-long		\
 	-Wno-format
 
-COMPILE_FLAGS	= -fPIC -O3 -flto -mtune=generic -std=c++11 \
+COMPILE_FLAGS	= -fPIC -O3 -flto=full $(ARCH_FLAGS) -std=c++17 \
 		$(WARN_FLAGS) 	\
 		$(DDS_BEHAVIOR) $(THREAD_COMPILE) $(THREADING)
 

@@ -472,81 +472,238 @@ void SetDeal(
 }
 
 
-void SetDealTables(
-  ThreadData * thrp)
+namespace
 {
-  unsigned int topBitRank = 1;
-  unsigned int topBitNo = 2;
-
-  // Initialization of the rel structure is inspired by
-  // a solution given by Thomas Andrews.
-
-  // rel[aggr].absRank[absolute rank][suit].hand is the hand
-  // (N = 0, E = 1 etc.) which holds the absolute rank in
-  // the suit characterized by aggr.
-  // rel[aggr].absRank[absolute rank][suit].rank is the
-  // relative rank of that card.
-
-  for (int s = 0; s < DDS_SUITS; s++)
+  void BuildHandLookupFromSuit(
+    const unsigned short int suitArg[DDS_HANDS][DDS_SUITS],
+    int (&handLookup)[DDS_SUITS][15])
   {
-    for (int ord = 1; ord <= 13; ord++)
+    std::memset(handLookup, 0, sizeof(handLookup));
+    for (int h = 1; h < DDS_HANDS; h++)
     {
-      thrp->rel[0].absRank[ord][s].hand = -1;
-      thrp->rel[0].absRank[ord][s].rank = 0;
-    }
-  }
-
-  // handLookup[suit][absolute rank] is the hand (N = 0 etc.)
-  // holding the absolute rank in suit.
-
-  int handLookup[DDS_SUITS][15];
-  for (int s = 0; s < DDS_SUITS; s++)
-  {
-    for (int r = 14; r >= 2; r--)
-    {
-      handLookup[s][r] = 0;
-      for (int h = 0; h < DDS_HANDS; h++)
+      for (int s = 0; s < DDS_SUITS; s++)
       {
-        if (thrp->suit[h][s] & bitMapRank[r])
+        unsigned m = static_cast<unsigned>(suitArg[h][s]) & 0x1FFFU;
+        while (m != 0U)
         {
-          handLookup[s][r] = h;
-          break;
+          const unsigned bit = static_cast<unsigned>(__builtin_ctz(m));
+          m &= (m - 1U);
+          handLookup[s][bit + 2U] = h;
         }
       }
     }
   }
 
-  thrp->transTable->Init(handLookup);
-
-  relRanksType * relp;
-  for (unsigned int aggr = 1; aggr < 8192; aggr++)
+  void BuildRelRanksTable(
+    relRanksType * targetRel,
+    const int (&handLookup)[DDS_SUITS][15])
   {
-    if (aggr >= (topBitRank << 1))
-    {
-      /* Next top bit */
-      topBitRank <<= 1;
-      topBitNo++;
-    }
-
-    thrp->rel[aggr] = thrp->rel[aggr ^ topBitRank];
-    relp = &thrp->rel[aggr];
-
-    int weight = counttable[aggr];
-    for (int c = weight; c >= 2; c--)
+    for (int ord = 0; ord < 4; ord++)
     {
       for (int s = 0; s < DDS_SUITS; s++)
       {
-        relp->absRank[c][s].hand = relp->absRank[c - 1][s].hand;
-        relp->absRank[c][s].rank = relp->absRank[c - 1][s].rank;
+        targetRel[0].absRank[ord][s].hand = -1;
+        targetRel[0].absRank[ord][s].rank = 0;
       }
     }
-    for (int s = 0; s < DDS_SUITS; s++)
+
+    absRankType topRanks[15][DDS_SUITS];
+    std::memset(topRanks, 0, sizeof(topRanks));
+    for (int r = 2; r <= 14; r++)
     {
-      relp->absRank[1][s].hand =
-        static_cast<signed char>(handLookup[s][topBitNo]);
-      relp->absRank[1][s].rank = static_cast<char>(topBitNo);
+      for (int s = 0; s < DDS_SUITS; s++)
+      {
+        topRanks[r][s].hand = static_cast<signed char>(handLookup[s][r]);
+        topRanks[r][s].rank = static_cast<char>(r);
+      }
+    }
+
+    unsigned int topBitRank = 1U;
+    unsigned int topBitNo = 2U;
+
+    for (unsigned int aggr = 1U; aggr < 8192U; aggr++)
+    {
+      if (aggr >= (topBitRank << 1))
+      {
+        topBitRank <<= 1;
+        topBitNo++;
+      }
+
+      const relRanksType& prev = targetRel[aggr ^ topBitRank];
+      relRanksType& dst = targetRel[aggr];
+      dst.absRank[0][0].hand = -1;
+      dst.absRank[0][0].rank = 0;
+      dst.absRank[0][1].hand = -1;
+      dst.absRank[0][1].rank = 0;
+      dst.absRank[0][2].hand = -1;
+      dst.absRank[0][2].rank = 0;
+      dst.absRank[0][3].hand = -1;
+      dst.absRank[0][3].rank = 0;
+      std::memcpy(&dst.absRank[1][0], &topRanks[topBitNo][0], 8U);
+      std::memcpy(&dst.absRank[2][0], &prev.absRank[1][0], 16U);
     }
   }
+
+  bool IsSubsetOfSlotSuit(
+    const unsigned short int cand[DDS_HANDS][DDS_SUITS],
+    const unsigned short int superset[DDS_HANDS][DDS_SUITS])
+  {
+    unsigned diff = 0U;
+    for (int h = 0; h < DDS_HANDS; h++)
+    {
+      for (int s = 0; s < DDS_SUITS; s++)
+        diff |= static_cast<unsigned>(cand[h][s] & ~superset[h][s]);
+    }
+    return diff == 0U;
+  }
+
+  bool TryDisjointUnionSuit(
+    const unsigned short int a[DDS_HANDS][DDS_SUITS],
+    const unsigned short int b[DDS_HANDS][DDS_SUITS],
+    const int minOverlapCards,
+    unsigned short int (&outUnion)[DDS_HANDS][DDS_SUITS])
+  {
+    int overlapCards = 0;
+    for (int s = 0; s < DDS_SUITS; s++)
+    {
+      const unsigned short u0 = static_cast<unsigned short>(a[0][s] | b[0][s]);
+      const unsigned short u1 = static_cast<unsigned short>(a[1][s] | b[1][s]);
+      const unsigned short u2 = static_cast<unsigned short>(a[2][s] | b[2][s]);
+      const unsigned short u3 = static_cast<unsigned short>(a[3][s] | b[3][s]);
+
+      if (((u0 & u1) | (u0 & u2) | (u0 & u3) |
+           (u1 & u2) | (u1 & u3) | (u2 & u3)) != 0U)
+      {
+        return false;
+      }
+
+      outUnion[0][s] = u0;
+      outUnion[1][s] = u1;
+      outUnion[2][s] = u2;
+      outUnion[3][s] = u3;
+
+      overlapCards += counttable[a[0][s] & b[0][s]] +
+                      counttable[a[1][s] & b[1][s]] +
+                      counttable[a[2][s] & b[2][s]] +
+                      counttable[a[3][s] & b[3][s]];
+    }
+    return overlapCards >= minOverlapCards;
+  }
+}
+
+
+void SetDealTables(
+  ThreadData * thrp)
+{
+  int handLookup[DDS_SUITS][15];
+  BuildHandLookupFromSuit(thrp->suit, handLookup);
+  thrp->rel = thrp->defaultRel;
+  thrp->activeDealSlot = -1;
+  thrp->transTable->InitUncached(handLookup);
+  BuildRelRanksTable(thrp->defaultRel, handLookup);
+}
+
+
+bool SelectOrBuildDealTables(
+  ThreadData * thrp,
+  const int handRelFirst,
+  const int cardCount)
+{
+  if (handRelFirst > 0 || ! thrp->transTable->SupportsSlotCache())
+  {
+    SetDealTables(thrp);
+    return false;
+  }
+
+  // Fast Path A: Current active slot already covers every remaining card bit.
+  if (thrp->activeDealSlot >= 0)
+  {
+    const unsigned active = static_cast<unsigned>(thrp->activeDealSlot);
+    ThreadData::DealTableSlot& slot = thrp->dealSlots[active];
+    if (slot.valid && IsSubsetOfSlotSuit(thrp->suit, slot.tableSuit))
+    {
+      slot.lruTick = ++thrp->dealSlotClock;
+      thrp->rel = slot.rel.get();
+      thrp->transTable->BindSlot(active);
+      return true;
+    }
+  }
+
+  // Fast Path B: Another cached world slot already covers every remaining card bit.
+  const unsigned usedSlots = thrp->dealSlotCount;
+  for (unsigned k = 0U; k < usedSlots; k++)
+  {
+    if (static_cast<int>(k) == thrp->activeDealSlot)
+      continue;
+    ThreadData::DealTableSlot& slot = thrp->dealSlots[k];
+    if (slot.valid && IsSubsetOfSlotSuit(thrp->suit, slot.tableSuit))
+    {
+      slot.lruTick = ++thrp->dealSlotClock;
+      thrp->activeDealSlot = static_cast<int>(k);
+      thrp->rel = slot.rel.get();
+      thrp->transTable->BindSlot(k);
+      return false;
+    }
+  }
+
+  // Fast Path C: Sibling sub-deal of an already-cached world (disjoint union).
+  const int minOverlap = (cardCount + 1) / 2;
+  unsigned short int mergedSuit[DDS_HANDS][DDS_SUITS];
+  for (unsigned k = 0U; k < usedSlots; k++)
+  {
+    ThreadData::DealTableSlot& slot = thrp->dealSlots[k];
+    if (! slot.valid)
+      continue;
+    if (TryDisjointUnionSuit(slot.tableSuit, thrp->suit, minOverlap, mergedSuit))
+    {
+      const bool wasActive = (static_cast<int>(k) == thrp->activeDealSlot);
+      std::memcpy(slot.tableSuit, mergedSuit, sizeof(slot.tableSuit));
+      slot.lruTick = ++thrp->dealSlotClock;
+      int handLookup[DDS_SUITS][15];
+      BuildHandLookupFromSuit(slot.tableSuit, handLookup);
+      BuildRelRanksTable(slot.rel.get(), handLookup);
+      thrp->transTable->InitAndBindSlot(k, handLookup);
+      thrp->rel = slot.rel.get();
+      thrp->activeDealSlot = static_cast<int>(k);
+      return wasActive;
+    }
+  }
+
+  // Path D: Allocate an unused slot in O(1) or evict the least-recently-used slot.
+  unsigned victim = 0U;
+  if (usedSlots < ThreadData::kDealTableCacheSlots)
+  {
+    victim = usedSlots;
+    thrp->dealSlotCount = usedSlots + 1U;
+  }
+  else
+  {
+    std::uint64_t oldestTick = thrp->dealSlots[0].lruTick;
+    victim = 0U;
+    for (unsigned k = 1U; k < ThreadData::kDealTableCacheSlots; k++)
+    {
+      if (thrp->dealSlots[k].lruTick < oldestTick)
+      {
+        oldestTick = thrp->dealSlots[k].lruTick;
+        victim = k;
+      }
+    }
+  }
+
+  ThreadData::DealTableSlot& dstSlot = thrp->dealSlots[victim];
+  if (! dstSlot.rel)
+    dstSlot.rel.reset(new relRanksType[8192]);
+  std::memcpy(dstSlot.tableSuit, thrp->suit, sizeof(dstSlot.tableSuit));
+  dstSlot.valid = true;
+  dstSlot.lruTick = ++thrp->dealSlotClock;
+
+  int handLookup[DDS_SUITS][15];
+  BuildHandLookupFromSuit(dstSlot.tableSuit, handLookup);
+  BuildRelRanksTable(dstSlot.rel.get(), handLookup);
+  thrp->transTable->InitAndBindSlot(victim, handLookup);
+  thrp->rel = dstSlot.rel.get();
+  thrp->activeDealSlot = static_cast<int>(victim);
+  return false;
 }
 
 
@@ -686,6 +843,10 @@ static const char * ErrorText(const int code)
       return TEXT_TOO_MANY_TABLES;
     case RETURN_CHUNK_SIZE:
       return TEXT_CHUNK_SIZE;
+    case RETURN_ALPHA_MU_FAULT:
+      return TEXT_ALPHA_MU_FAULT;
+    case RETURN_ALPHA_MU_NO_WORLDS:
+      return TEXT_ALPHA_MU_NO_WORLDS;
     default:
       return "Not a DDS error code";
   }

@@ -16,25 +16,25 @@ OutcomeVector MakeBinaryOutcome(
     const string& text)
   {
     const unsigned n = static_cast<unsigned>(text.size());
-    std::uint64_t validBits = 0ULL;
-    std::uint64_t winBits = 0ULL;
+    WorldMask validMask = WorldMask::None(n);
+    WorldMask winMask = WorldMask::None(n);
     for (unsigned i = 0; i < n; i++)
     {
       if (text[i] == '0')
       {
-        validBits |= (1ULL << i);
+        validMask.SetBit(i);
       }
       else if (text[i] == '1')
       {
-        validBits |= (1ULL << i);
-        winBits |= (1ULL << i);
+        validMask.SetBit(i);
+        winMask.SetBit(i);
       }
       else if (text[i] == 'x' || text[i] == 'X' || text[i] == '?')
         continue;
       else
         throw runtime_error("MakeBinaryOutcome expects only 0/1/x text");
     }
-    return OutcomeVector::MakeBinary(n, validBits, winBits);
+    return OutcomeVector::MakeBinary(n, validMask, winMask);
   }
 void AddChild(
     ToyNode& parent,
@@ -57,7 +57,13 @@ string MakeTTKey(
   {
     ostringstream oss;
     oss << node.name << "|" << maxMoves << "|" << usefulWorlds.count << "|"
-        << usefulWorlds.bits;
+        << usefulWorlds.words[0];
+    if (usefulWorlds.count > 64U)
+    {
+      oss << "|" << usefulWorlds.words[1]
+          << "|" << usefulWorlds.words[2]
+          << "|" << usefulWorlds.words[3];
+    }
     return oss.str();
   }
 ParetoFront MakeFront(
@@ -103,7 +109,8 @@ ParetoFront MakeSingleWorldFront(
   {
     ParetoFront front(worldCount);
     OutcomeVector vec(worldCount);
-    vec.valid = WorldMask(worldCount, 1ULL << world);
+    vec.valid = WorldMask::None(worldCount);
+    vec.valid.SetBit(world);
     vec.values[world] = value;
     front.Insert(vec);
     return front;
@@ -114,9 +121,12 @@ ParetoFront MakeSingleWorldBinaryFront(
     const int winBit)
   {
     ParetoFront front(worldCount);
-    const std::uint64_t bit = (1ULL << world);
-    front.Insert(OutcomeVector::MakeBinary(
-      worldCount, bit, (winBit > 0 ? bit : 0ULL)));
+    WorldMask validMask = WorldMask::None(worldCount);
+    validMask.SetBit(world);
+    WorldMask winMask = WorldMask::None(worldCount);
+    if (winBit > 0)
+      winMask.SetBit(world);
+    front.Insert(OutcomeVector::MakeBinary(worldCount, validMask, winMask));
     return front;
   }
 ParetoFront ThresholdFrontToContractTarget(
@@ -126,27 +136,22 @@ ParetoFront ThresholdFrontToContractTarget(
     ParetoFront projected(exactFront.worldCount);
     for (const auto& vec : exactFront.vectors)
     {
-      std::uint64_t winBits = 0ULL;
-      std::uint64_t m = vec.valid.bits;
-      while (m != 0ULL)
+      WorldMask winMask = WorldMask::None(exactFront.worldCount);
+      const std::int8_t * const ptr = vec.values.DataPtr();
+      vec.valid.ForEachWorld([&](const unsigned w)
       {
-        const unsigned w = static_cast<unsigned>(__builtin_ctzll(m));
-        m &= (m - 1ULL);
-        if (vec.values[w] >= targetTricks)
-          winBits |= (1ULL << w);
-      }
+        if (static_cast<int>(ptr[w]) >= targetTricks)
+          winMask.SetBit(w);
+      });
       projected.Insert(OutcomeVector::MakeBinary(
-        exactFront.worldCount, vec.valid.bits, winBits));
+        exactFront.worldCount, vec.valid, winMask));
     }
     return projected;
   }
 unsigned SoleWorldIndex(const WorldMask& mask)
   {
-    for (unsigned i = 0; i < mask.count; i++)
-    {
-      if (mask.Has(i))
-        return i;
-    }
+    if (! mask.Empty())
+      return mask.FirstSetWorld();
 
     throw runtime_error("SoleWorldIndex called on empty mask");
   }
@@ -275,7 +280,7 @@ ParetoFront SearchToy(
     {
       if (node.optimisticValues.valid.Has(i))
       {
-        nodeOptimistic.valid.bits |= (1ULL << i);
+        nodeOptimistic.valid.SetBit(i);
         nodeOptimistic.values[i] = node.optimisticValues.values[i];
       }
     }

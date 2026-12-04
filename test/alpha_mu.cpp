@@ -7,7 +7,7 @@
 #include <stdexcept>
 #include <string>
 
-#include "../include/alpha_mu/api.h"
+#include "../src/alpha_mu_core.h"
 #include "alpha_mu/tests.h"
 
 using namespace std;
@@ -158,6 +158,17 @@ namespace
 	Check(false,
 	  "decision policy should be one of mu or weighted");
 	return ALPHA_MU_DECISION_POLICY_MU;
+  }
+  AlphaMuSamplingPolicy ParseSamplingPolicyToken(const string& text)
+  {
+	const string upper = Uppercase(text);
+	if (upper == "HASH_STRIDE" || upper == "HASH-STRIDE" || upper == "HASH")
+	  return ALPHA_MU_SAMPLING_HASH_STRIDE;
+	if (upper == "STRATIFIED" || upper == "STRATIFIED_SHAPE_HONORS")
+	  return ALPHA_MU_SAMPLING_STRATIFIED;
+	Check(false,
+	  "sampling policy should be hash_stride or stratified");
+	return ALPHA_MU_SAMPLING_HASH_STRIDE;
   }
   AlphaMuObjective ParseObjectiveToken(const string& text)
   {
@@ -413,6 +424,7 @@ int main(int argc, char ** argv)
 	  double timeBudget = 0.0;
 	  int prefixCards = -1;
 	  unsigned samplingSeed = 42U;
+	  AlphaMuSamplingPolicy samplingPolicy = ALPHA_MU_SAMPLING_HASH_STRIDE;
 	  AlphaMuObjective objective = ALPHA_MU_OBJECTIVE_EXACT_TRICKS;
 	  int contractTargetTricks = -1;
 	  int maxWorkers = 0;
@@ -435,6 +447,10 @@ int main(int argc, char ** argv)
 		  Check(TryParseIntArgument(argv[a + 1], parsedSeed) && parsedSeed >= 0,
 			"solve seed should be a non-negative integer");
 		  samplingSeed = static_cast<unsigned>(parsedSeed);
+		}
+		else if (flag == "--sampling-policy")
+		{
+		  samplingPolicy = ParseSamplingPolicyToken(argv[a + 1]);
 		}
 		else if (flag == "--objective")
 		{
@@ -476,6 +492,7 @@ int main(int argc, char ** argv)
 	  request.timeBudgetSeconds = timeBudget;
 	  request.prefixCards = prefixCards;
 	  request.samplingSeed = samplingSeed;
+	  request.samplingPolicy = samplingPolicy;
 	  request.objective = objective;
 	  request.contractTargetTricks = contractTargetTricks;
 	  request.maxWorkers = maxWorkers;
@@ -567,6 +584,8 @@ int main(int argc, char ** argv)
 		}
 		else if (flag == "--decision-policy")
 		  request.decisionPolicy = ParseDecisionPolicyToken(value);
+		else if (flag == "--sampling-policy")
+		  request.samplingPolicy = ParseSamplingPolicyToken(value);
 		else if (flag == "--objective")
 		  request.objective = ParseObjectiveToken(value);
 		else if (flag == "--target")

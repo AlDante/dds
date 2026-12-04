@@ -6,6 +6,7 @@
  * Copyright 2026 by David Jenkins.  All rights reserved.
  */
 
+#include <fstream>
 #include "alpha_mu_core.h"
 
 namespace alpha_mu
@@ -690,6 +691,727 @@ namespace alpha_mu
          << endl;
 
     cout << setprecision(3);
+  }
+
+  namespace
+  {
+    string JsonEscape(const string& input)
+    {
+      string out;
+      out.reserve(input.size() + 8U);
+      out.push_back('"');
+      for (size_t i = 0U; i < input.size(); i++)
+      {
+        const unsigned char c = static_cast<unsigned char>(input[i]);
+        switch (c)
+        {
+          case '"': out += "\\\""; break;
+          case '\\': out += "\\\\"; break;
+          case '\b': out += "\\b"; break;
+          case '\f': out += "\\f"; break;
+          case '\n': out += "\\n"; break;
+          case '\r': out += "\\r"; break;
+          case '\t': out += "\\t"; break;
+          default:
+            if (c < 0x20U)
+            {
+              char buf[8];
+              snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(c));
+              out += buf;
+            }
+            else
+            {
+              out.push_back(static_cast<char>(c));
+            }
+            break;
+        }
+      }
+      out.push_back('"');
+      return out;
+    }
+
+    string UppercaseToken(const string& text)
+    {
+      string out(text);
+      for (size_t i = 0U; i < out.size(); i++)
+        out[i] = static_cast<char>(toupper(static_cast<unsigned char>(out[i])));
+      return out;
+    }
+
+    int ParseSeatTokenStrict(const string& text)
+    {
+      const string up = UppercaseToken(text);
+      Check(up.size() == 1U,
+        string("seat token should be one of N, E, S, W, got '") + text + "'");
+      const int seat = SeatIndex(up[0]);
+      Check(seat >= 0,
+        string("unknown seat token '") + text + "'");
+      return seat;
+    }
+
+    int ParseSuitTokenStrict(const string& text)
+    {
+      const string up = UppercaseToken(text);
+      Check(up.size() == 1U,
+        string("suit token should be one of S, H, D, C, got '") + text + "'");
+      return SuitFromPlayChar(up[0]);
+    }
+
+    char ParseRankTokenStrict(const string& text)
+    {
+      const string up = UppercaseToken(text);
+      Check(up.size() == 1U && RankCharToIndex(up[0]) >= 0,
+        string("rank token should be a valid card rank, got '") + text + "'");
+      return up[0];
+    }
+
+    int ParseIntTokenStrict(const string& text, const string& label)
+    {
+      size_t used = 0U;
+      int val = 0;
+      try
+      {
+        val = stoi(text, &used);
+      }
+      catch (const exception&)
+      {
+        Check(false, label + " should be a valid integer, got '" + text + "'");
+      }
+      Check(used == text.size(),
+        label + " should be a valid integer, got '" + text + "'");
+      return val;
+    }
+
+    HandType ParseHandTypeTokenStrict(const string& text)
+    {
+      const string up = UppercaseToken(text);
+      if (up == "BALANCED")
+        return HAND_TYPE_BALANCED;
+      if (up == "ONE_SUITER" || up == "ONESUITER")
+        return HAND_TYPE_ONE_SUITER;
+      if (up == "TWO_SUITER" || up == "TWOSUITER")
+        return HAND_TYPE_TWO_SUITER;
+      if (up == "THREE_SUITER" || up == "THREESUITER")
+        return HAND_TYPE_THREE_SUITER;
+      Check(false, string("unknown hand_type '") + text + "'");
+      return HAND_TYPE_BALANCED;
+    }
+
+    // Minimal recursive-descent JSON parser for external constraint files.
+    struct MiniJsonParser
+    {
+      const string& src;
+      size_t pos;
+
+      explicit MiniJsonParser(const string& s) : src(s), pos(0U) {}
+
+      void SkipWs()
+      {
+        while (pos < src.size() &&
+               (src[pos] == ' ' || src[pos] == '\t' ||
+                src[pos] == '\r' || src[pos] == '\n'))
+        {
+          pos++;
+        }
+      }
+
+      char Peek()
+      {
+        SkipWs();
+        return (pos < src.size() ? src[pos] : '\0');
+      }
+
+      void Expect(const char ch)
+      {
+        SkipWs();
+        Check(pos < src.size() && src[pos] == ch,
+          string("JSON parse error: expected '") + string(1, ch) + "'");
+        pos++;
+      }
+
+      string ParseString()
+      {
+        Expect('"');
+        string out;
+        while (pos < src.size())
+        {
+          const char c = src[pos++];
+          if (c == '"')
+            return out;
+          if (c == '\\')
+          {
+            Check(pos < src.size(), "JSON parse error: truncated escape");
+            const char esc = src[pos++];
+            switch (esc)
+            {
+              case '"': out.push_back('"'); break;
+              case '\\': out.push_back('\\'); break;
+              case '/': out.push_back('/'); break;
+              case 'b': out.push_back('\b'); break;
+              case 'f': out.push_back('\f'); break;
+              case 'n': out.push_back('\n'); break;
+              case 'r': out.push_back('\r'); break;
+              case 't': out.push_back('\t'); break;
+              default: out.push_back(esc); break;
+            }
+          }
+          else
+          {
+            out.push_back(c);
+          }
+        }
+        Check(false, "JSON parse error: unterminated string");
+        return out;
+      }
+
+      int ParseInt()
+      {
+        SkipWs();
+        const size_t start = pos;
+        if (pos < src.size() && (src[pos] == '-' || src[pos] == '+'))
+          pos++;
+        while (pos < src.size() && isdigit(static_cast<unsigned char>(src[pos])))
+          pos++;
+        Check(pos > start, "JSON parse error: expected integer");
+        return ParseIntTokenStrict(src.substr(start, pos - start), "JSON integer");
+      }
+
+      void SkipValue()
+      {
+        const char c = Peek();
+        if (c == '"')
+        {
+          (void)ParseString();
+          return;
+        }
+        if (c == '{')
+        {
+          Expect('{');
+          if (Peek() == '}')
+          {
+            Expect('}');
+            return;
+          }
+          for (;;)
+          {
+            (void)ParseString();
+            Expect(':');
+            SkipValue();
+            if (Peek() == ',')
+              Expect(',');
+            else
+              break;
+          }
+          Expect('}');
+          return;
+        }
+        if (c == '[')
+        {
+          Expect('[');
+          if (Peek() == ']')
+          {
+            Expect(']');
+            return;
+          }
+          for (;;)
+          {
+            SkipValue();
+            if (Peek() == ',')
+              Expect(',');
+            else
+              break;
+          }
+          Expect(']');
+          return;
+        }
+        const size_t start = pos;
+        while (pos < src.size() &&
+               src[pos] != ',' && src[pos] != '}' && src[pos] != ']' &&
+               ! isspace(static_cast<unsigned char>(src[pos])))
+        {
+          pos++;
+        }
+        Check(pos > start, "JSON parse error: unexpected token");
+      }
+
+      WorldConstraint ParseConstraintObject()
+      {
+        Expect('{');
+        string kind;
+        string seat;
+        string suit;
+        string rank;
+        string handType;
+        bool hasValue = false;
+        int value = 0;
+
+        if (Peek() != '}')
+        {
+          for (;;)
+          {
+            const string key = ParseString();
+            Expect(':');
+            if (key == "kind" || key == "type")
+              kind = ParseString();
+            else if (key == "seat")
+              seat = ParseString();
+            else if (key == "suit")
+              suit = ParseString();
+            else if (key == "rank")
+              rank = ParseString();
+            else if (key == "hand_type" || key == "handType")
+              handType = ParseString();
+            else if (key == "value" || key == "length" || key == "hcp")
+            {
+              value = ParseInt();
+              hasValue = true;
+            }
+            else
+            {
+              SkipValue();
+            }
+
+            if (Peek() == ',')
+              Expect(',');
+            else
+              break;
+          }
+        }
+        Expect('}');
+
+        Check(! kind.empty(), "JSON constraint object requires 'kind'");
+        const string upKind = UppercaseToken(kind);
+        if (upKind == "HAS_CARD")
+        {
+          return WorldConstraint::HasCard(
+            ParseSeatTokenStrict(seat), ParseSuitTokenStrict(suit), ParseRankTokenStrict(rank));
+        }
+        if (upKind == "NOT_HAS_CARD")
+        {
+          return WorldConstraint::NotHasCard(
+            ParseSeatTokenStrict(seat), ParseSuitTokenStrict(suit), ParseRankTokenStrict(rank));
+        }
+        if (upKind == "MIN_LENGTH")
+        {
+          Check(hasValue, "JSON min_length constraint requires 'value'");
+          return WorldConstraint::MinLength(
+            ParseSeatTokenStrict(seat), ParseSuitTokenStrict(suit), value);
+        }
+        if (upKind == "MAX_LENGTH")
+        {
+          Check(hasValue, "JSON max_length constraint requires 'value'");
+          return WorldConstraint::MaxLength(
+            ParseSeatTokenStrict(seat), ParseSuitTokenStrict(suit), value);
+        }
+        if (upKind == "MIN_HCP")
+        {
+          Check(hasValue, "JSON min_hcp constraint requires 'value'");
+          return WorldConstraint::MinHCP(ParseSeatTokenStrict(seat), value);
+        }
+        if (upKind == "MAX_HCP")
+        {
+          Check(hasValue, "JSON max_hcp constraint requires 'value'");
+          return WorldConstraint::MaxHCP(ParseSeatTokenStrict(seat), value);
+        }
+        if (upKind == "BALANCED")
+        {
+          return WorldConstraint::Balanced(ParseSeatTokenStrict(seat));
+        }
+        if (upKind == "HAND_TYPE")
+        {
+          return WorldConstraint::HandTypeConstraint(
+            ParseSeatTokenStrict(seat), ParseHandTypeTokenStrict(handType));
+        }
+        if (upKind == "PARTNERSHIP_MIN_LENGTH")
+        {
+          Check(hasValue, "JSON partnership_min_length constraint requires 'value'");
+          return WorldConstraint::PartnershipMinLength(
+            ParseSeatTokenStrict(seat), ParseSuitTokenStrict(suit), value);
+        }
+        if (upKind == "PARTNERSHIP_MAX_LENGTH")
+        {
+          Check(hasValue, "JSON partnership_max_length constraint requires 'value'");
+          return WorldConstraint::PartnershipMaxLength(
+            ParseSeatTokenStrict(seat), ParseSuitTokenStrict(suit), value);
+        }
+        if (upKind == "PARTNERSHIP_MIN_HCP")
+        {
+          Check(hasValue, "JSON partnership_min_hcp constraint requires 'value'");
+          return WorldConstraint::PartnershipMinHCP(ParseSeatTokenStrict(seat), value);
+        }
+        if (upKind == "PARTNERSHIP_MAX_HCP")
+        {
+          Check(hasValue, "JSON partnership_max_hcp constraint requires 'value'");
+          return WorldConstraint::PartnershipMaxHCP(ParseSeatTokenStrict(seat), value);
+        }
+        Check(false, string("unknown JSON constraint kind '") + kind + "'");
+        return WorldConstraint();
+      }
+
+      WorldPlausibilityHint ParsePlausibilityObject()
+      {
+        Expect('{');
+        int weight = 1;
+        string label;
+        bool haveConstraint = false;
+        WorldConstraint constraint;
+
+        if (Peek() != '}')
+        {
+          for (;;)
+          {
+            const string key = ParseString();
+            Expect(':');
+            if (key == "weight")
+            {
+              weight = ParseInt();
+            }
+            else if (key == "label")
+            {
+              label = ParseString();
+            }
+            else if (key == "constraint")
+            {
+              if (Peek() == '"')
+                constraint = ParseAlphaMuConstraintToken(ParseString());
+              else
+                constraint = ParseConstraintObject();
+              haveConstraint = true;
+            }
+            else
+            {
+              SkipValue();
+            }
+            if (Peek() == ',')
+              Expect(',');
+            else
+              break;
+          }
+        }
+        Expect('}');
+        Check(haveConstraint, "JSON plausibility object requires 'constraint'");
+        if (label.empty())
+          label = ConstraintToString(constraint);
+        return WorldPlausibilityHint::Prefer(constraint, weight, label);
+      }
+    };
+  }
+
+  WorldConstraint ParseAlphaMuConstraintToken(const string& token)
+  {
+    const vector<string> parts = SplitString(token, ':', false);
+    Check(! parts.empty(), "constraint token should not be empty");
+    const string kind = UppercaseToken(parts[0]);
+
+    if (kind == "HAS_CARD")
+    {
+      Check(parts.size() == 4U,
+        "has_card constraint should look like has_card:E:S:Q");
+      return WorldConstraint::HasCard(
+        ParseSeatTokenStrict(parts[1]),
+        ParseSuitTokenStrict(parts[2]),
+        ParseRankTokenStrict(parts[3]));
+    }
+    if (kind == "NOT_HAS_CARD")
+    {
+      Check(parts.size() == 4U,
+        "not_has_card constraint should look like not_has_card:W:H:T");
+      return WorldConstraint::NotHasCard(
+        ParseSeatTokenStrict(parts[1]),
+        ParseSuitTokenStrict(parts[2]),
+        ParseRankTokenStrict(parts[3]));
+    }
+    if (kind == "MIN_LENGTH" || kind == "MAX_LENGTH")
+    {
+      Check(parts.size() == 4U,
+        "length constraint should look like min_length:E:S:5");
+      const int length = ParseIntTokenStrict(parts[3], "length constraint");
+      return (kind == "MIN_LENGTH" ?
+        WorldConstraint::MinLength(
+          ParseSeatTokenStrict(parts[1]), ParseSuitTokenStrict(parts[2]), length) :
+        WorldConstraint::MaxLength(
+          ParseSeatTokenStrict(parts[1]), ParseSuitTokenStrict(parts[2]), length));
+    }
+    if (kind == "MIN_HCP" || kind == "MAX_HCP")
+    {
+      Check(parts.size() == 3U,
+        "HCP constraint should look like min_hcp:E:12");
+      const int hcp = ParseIntTokenStrict(parts[2], "HCP constraint");
+      return (kind == "MIN_HCP" ?
+        WorldConstraint::MinHCP(ParseSeatTokenStrict(parts[1]), hcp) :
+        WorldConstraint::MaxHCP(ParseSeatTokenStrict(parts[1]), hcp));
+    }
+    if (kind == "BALANCED")
+    {
+      Check(parts.size() == 2U,
+        "balanced constraint should look like balanced:E");
+      return WorldConstraint::Balanced(ParseSeatTokenStrict(parts[1]));
+    }
+    if (kind == "HAND_TYPE")
+    {
+      Check(parts.size() == 3U,
+        "hand_type constraint should look like hand_type:E:one_suiter");
+      return WorldConstraint::HandTypeConstraint(
+        ParseSeatTokenStrict(parts[1]), ParseHandTypeTokenStrict(parts[2]));
+    }
+    if (kind == "PARTNERSHIP_MIN_LENGTH" || kind == "PARTNERSHIP_MAX_LENGTH")
+    {
+      Check(parts.size() == 4U,
+        "partnership length constraint should look like partnership_min_length:E:H:8");
+      const int length = ParseIntTokenStrict(parts[3], "partnership length constraint");
+      return (kind == "PARTNERSHIP_MIN_LENGTH" ?
+        WorldConstraint::PartnershipMinLength(
+          ParseSeatTokenStrict(parts[1]), ParseSuitTokenStrict(parts[2]), length) :
+        WorldConstraint::PartnershipMaxLength(
+          ParseSeatTokenStrict(parts[1]), ParseSuitTokenStrict(parts[2]), length));
+    }
+    if (kind == "PARTNERSHIP_MIN_HCP" || kind == "PARTNERSHIP_MAX_HCP")
+    {
+      Check(parts.size() == 3U,
+        "partnership HCP constraint should look like partnership_min_hcp:E:20");
+      const int hcp = ParseIntTokenStrict(parts[2], "partnership HCP constraint");
+      return (kind == "PARTNERSHIP_MIN_HCP" ?
+        WorldConstraint::PartnershipMinHCP(ParseSeatTokenStrict(parts[1]), hcp) :
+        WorldConstraint::PartnershipMaxHCP(ParseSeatTokenStrict(parts[1]), hcp));
+    }
+
+    Check(false, string("unknown constraint token kind ") + parts[0]);
+    return WorldConstraint();
+  }
+
+  WorldPlausibilityHint ParseAlphaMuPlausibilityToken(const string& token)
+  {
+    const vector<string> parts = SplitString(token, '|', false);
+    Check(parts.size() == 2U || parts.size() == 3U,
+      "plausibility hints should look like weight|constraint or weight|constraint|label");
+    const int weight = ParseIntTokenStrict(parts[0], "plausibility hint weight");
+    const WorldConstraint constraint = ParseAlphaMuConstraintToken(parts[1]);
+    const string label = (parts.size() == 3U ? parts[2] : ConstraintToString(constraint));
+    return WorldPlausibilityHint::Prefer(constraint, weight, label);
+  }
+
+  void LoadAlphaMuConstraintsJSON(
+    const string& filePath,
+    vector<WorldConstraint>& constraintsOut,
+    vector<WorldPlausibilityHint>& hintsOut)
+  {
+    ifstream fin(filePath.c_str());
+    Check(fin.is_open(), string("could not open constraints JSON file ") + filePath);
+    ostringstream buffer;
+    buffer << fin.rdbuf();
+    const string content = buffer.str();
+
+    MiniJsonParser parser(content);
+    parser.Expect('{');
+    if (parser.Peek() != '}')
+    {
+      for (;;)
+      {
+        const string key = parser.ParseString();
+        parser.Expect(':');
+        if (key == "constraints" || key == "bidding_constraints")
+        {
+          parser.Expect('[');
+          if (parser.Peek() != ']')
+          {
+            for (;;)
+            {
+              if (parser.Peek() == '"')
+                constraintsOut.push_back(ParseAlphaMuConstraintToken(parser.ParseString()));
+              else
+                constraintsOut.push_back(parser.ParseConstraintObject());
+              if (parser.Peek() == ',')
+                parser.Expect(',');
+              else
+                break;
+            }
+          }
+          parser.Expect(']');
+        }
+        else if (key == "plausibility" || key == "plausibility_hints")
+        {
+          parser.Expect('[');
+          if (parser.Peek() != ']')
+          {
+            for (;;)
+            {
+              if (parser.Peek() == '"')
+                hintsOut.push_back(ParseAlphaMuPlausibilityToken(parser.ParseString()));
+              else
+                hintsOut.push_back(parser.ParsePlausibilityObject());
+              if (parser.Peek() == ',')
+                parser.Expect(',');
+              else
+                break;
+            }
+          }
+          parser.Expect(']');
+        }
+        else
+        {
+          parser.SkipValue();
+        }
+        if (parser.Peek() == ',')
+          parser.Expect(',');
+        else
+          break;
+      }
+    }
+    parser.Expect('}');
+  }
+
+  string FormatAlphaMuSolveResultJSON(const AlphaMuSolveResult& result)
+  {
+    ostringstream oss;
+    oss.setf(ios::fixed);
+
+    oss << "{\n";
+    oss << "  \"valid\": " << (result.valid ? "true" : "false") << ",\n";
+    oss << "  \"chosen_move\": "
+        << (result.valid ? JsonEscape(CardToken(result.chosenMove)) : "null") << ",\n";
+    oss << "  \"contract\": {\n";
+    oss << "    \"level\": " << result.contractLevel << ",\n";
+    oss << "    \"trump\": " << JsonEscape(ContractTrumpName(result.contractTrumpSuit)) << ",\n";
+    oss << "    \"declarer\": " << JsonEscape(SeatName(result.declarerSeat)) << ",\n";
+    oss << "    \"leader\": " << JsonEscape(SeatName(result.leaderSeat)) << "\n";
+    oss << "  },\n";
+    oss << "  \"decision_point\": {\n";
+    oss << "    \"player\": " << JsonEscape(SeatName(result.playerToMove)) << ",\n";
+    oss << "    \"side\": " << JsonEscape(result.decisionOnDeclarerSide ? "declarer" : "defender") << ",\n";
+    oss << "    \"prefix_cards\": " << result.prefixPlayLength << ",\n";
+    oss << "    \"full_play_cards\": " << result.fullPlayLength << "\n";
+    oss << "  },\n";
+    oss << "  \"objective\": {\n";
+    oss << "    \"mode\": " << JsonEscape(AlphaMuObjectiveName(result.objective)) << ",\n";
+    oss << "    \"target_tricks\": " << result.contractTargetTricks << ",\n";
+    oss << "    \"decision_policy\": " << JsonEscape(AlphaMuDecisionPolicyName(result.appliedDecisionPolicy)) << "\n";
+    oss << "  },\n";
+    oss << "  \"search\": {\n";
+    oss << "    \"depth_tricks\": " << result.depthSearched << ",\n";
+    oss << "    \"mu\": " << setprecision(6) << result.rootFront.Mu() << ",\n";
+    oss << "    \"chosen_weighted_score\": " << setprecision(6)
+        << (result.hasChosenMoveWeightedScore ? result.chosenMoveWeightedScore : result.rootFront.Mu()) << ",\n";
+    oss << "    \"root_vectors\": " << result.rootFront.vectors.size() << ",\n";
+    oss << "    \"nodes\": " << result.searchNodes << ",\n";
+    oss << "    \"dds_leaf_calls\": " << result.ddsLeafCalls << ",\n";
+    oss << "    \"tt_probes\": " << result.ttProbes << ",\n";
+    oss << "    \"tt_hits\": " << result.ttHits << ",\n";
+    oss << "    \"tt_stores\": " << result.ttStores << ",\n";
+    oss << "    \"equivalent_collapsed\": " << result.bridgeSearchStats.equivalentMovesCollapsed << "\n";
+    oss << "  },\n";
+    oss << "  \"worlds\": {\n";
+    oss << "    \"raw\": " << result.worldCount << ",\n";
+    oss << "    \"surviving\": " << result.survivingWorldCount << ",\n";
+    oss << "    \"valid_root_worlds\": " << result.rootReport.validWorlds.PopCount() << ",\n";
+    oss << "    \"useful_root_worlds\": " << result.rootReport.usefulWorlds.PopCount() << ",\n";
+    oss << "    \"active_indices\": [";
+    for (size_t i = 0U; i < result.activeWorldIndices.size(); i++)
+    {
+      if (i > 0U) oss << ", ";
+      oss << result.activeWorldIndices[i];
+    }
+    oss << "]\n";
+    oss << "  },\n";
+    oss << "  \"timing_seconds\": {\n";
+    oss << setprecision(6);
+    oss << "    \"total\": " << result.totalSeconds << ",\n";
+    oss << "    \"world_gen\": " << result.worldGenerationSeconds << ",\n";
+    oss << "    \"search\": " << result.searchSeconds << ",\n";
+    oss << "    \"bridge_search\": " << max(0.0, result.searchSeconds - result.ddsLeafSeconds) << ",\n";
+    oss << "    \"dds_leaves\": " << result.ddsLeafSeconds << "\n";
+    oss << "  },\n";
+    oss << "  \"comparison\": {\n";
+    oss << "    \"actual_played_move\": "
+        << (result.hasActualPlayedMove ? JsonEscape(CardToken(result.actualPlayedMove)) : "null") << ",\n";
+    oss << "    \"actual_move_mu\": ";
+    if (result.hasActualMoveMu)
+      oss << setprecision(6) << result.actualMoveMu;
+    else
+      oss << "null";
+    oss << ",\n";
+    oss << "    \"actual_move_dds_score\": ";
+    if (result.hasActualMoveDDSScore)
+      oss << result.actualMoveDDSScore;
+    else
+      oss << "null";
+    oss << ",\n";
+    oss << "    \"chosen_move_dds_score\": ";
+    if (result.hasChosenMoveDDSScore)
+      oss << result.chosenMoveDDSScore;
+    else
+      oss << "null";
+    oss << ",\n";
+    oss << "    \"dds_best_move\": "
+        << (result.hasDDSBestMove ? JsonEscape(CardToken(result.ddsBestMove)) : "null") << ",\n";
+    oss << "    \"dds_best_score\": ";
+    if (result.hasDDSBestMove)
+      oss << result.ddsBestScore;
+    else
+      oss << "null";
+    oss << "\n";
+    oss << "  },\n";
+    oss << "  \"candidate_moves\": [\n";
+    for (size_t i = 0U; i < result.rootReport.children.size(); i++)
+    {
+      const BridgeRootChildReport& ch = result.rootReport.children[i];
+      oss << "    {\n";
+      oss << "      \"move\": " << JsonEscape(CardToken(ch.move)) << ",\n";
+      oss << "      \"mu\": " << setprecision(6) << ch.mu << ",\n";
+      oss << "      \"vectors\": " << ch.front.vectors.size() << ",\n";
+      oss << "      \"valid_worlds\": " << ch.validWorlds.PopCount() << ",\n";
+      oss << "      \"search_nodes\": " << ch.searchNodes << ",\n";
+      oss << "      \"dds_leaf_calls\": " << ch.ddsLeafCalls << "\n";
+      oss << "    }" << (i + 1U < result.rootReport.children.size() ? "," : "") << "\n";
+    }
+    oss << "  ]\n";
+    oss << "}";
+    return oss.str();
+  }
+
+  string FormatAlphaMuSolveResultsJSON(const vector<AlphaMuSolveResult>& results)
+  {
+    ostringstream oss;
+    oss << "[\n";
+    for (size_t i = 0U; i < results.size(); i++)
+    {
+      oss << FormatAlphaMuSolveResultJSON(results[i]);
+      if (i + 1U < results.size())
+        oss << ",";
+      oss << "\n";
+    }
+    oss << "]";
+    return oss.str();
+  }
+
+  string FormatExactPlayLineResultJSON(const ExactPlayLineResult& result)
+  {
+    ostringstream oss;
+    oss.setf(ios::fixed);
+    oss << "{\n";
+    oss << "  \"valid\": " << (result.valid ? "true" : "false") << ",\n";
+    oss << "  \"board_label\": " << JsonEscape(result.boardLabel) << ",\n";
+    oss << "  \"contract\": {\n";
+    oss << "    \"level\": " << result.contractLevel << ",\n";
+    oss << "    \"trump\": " << JsonEscape(ContractTrumpName(result.contractTrumpSuit)) << ",\n";
+    oss << "    \"declarer\": " << JsonEscape(SeatName(result.declarerSeat)) << "\n";
+    oss << "  },\n";
+    oss << "  \"prefix_cards\": " << result.prefixPlayLength << ",\n";
+    oss << "  \"player_to_move\": " << JsonEscape(SeatName(result.playerToMove)) << ",\n";
+    oss << "  \"projected_declarer_tricks\": " << result.projectedDeclarerTricks << ",\n";
+    oss << "  \"target_tricks\": " << result.targetTricks << ",\n";
+    oss << "  \"makes_contract\": " << (result.makesContract ? "true" : "false") << ",\n";
+    oss << "  \"total_seconds\": " << setprecision(6) << result.totalSeconds << ",\n";
+    oss << "  \"line\": [\n";
+    for (size_t i = 0U; i < result.line.size(); i++)
+    {
+      oss << "    {\"player\": " << JsonEscape(SeatName(result.line[i].player))
+          << ", \"move\": " << JsonEscape(CardToken(result.line[i].move))
+          << ", \"projected_tricks\": " << result.line[i].projectedDeclarerTricks
+          << "}" << (i + 1U < result.line.size() ? "," : "") << "\n";
+    }
+    oss << "  ]\n";
+    oss << "}";
+    return oss.str();
   }
 }
 

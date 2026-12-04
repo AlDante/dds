@@ -182,9 +182,9 @@ namespace alpha_mu
 
     void PopulateDecisionWorldExplanation(
       AlphaMuSolveResult& result,
-      const DecisionWorldPipelineResult& pipeline)
+      DecisionWorldPipelineResult& pipeline)
     {
-      result.worldExplanation = pipeline.explanation;
+      result.worldExplanation = std::move(pipeline.explanation);
       result.activeWorldIndices = pipeline.activeWorldIndices;
       result.activeWorldSerializations.clear();
       result.activeWorldSerializations.reserve(pipeline.activeWorlds.size());
@@ -198,16 +198,58 @@ namespace alpha_mu
         "survived into the compacted decision-point world set searched by alpha-mu");
       const string inactiveMsg(
         "not active in the compacted decision-point world set searched by alpha-mu");
-      for (unsigned i = 0; i < result.worldExplanation.worlds.size(); i++)
+      const size_t n = result.worldExplanation.worlds.size();
+      const auto annotateSlice = [&](const size_t beginIdx, const size_t endIdx)
       {
-        WorldExplanation& world = result.worldExplanation.worlds[i];
-        world.accepted = binary_search(
-          pipeline.activeWorldIndices.begin(),
-          pipeline.activeWorldIndices.end(),
-          world.worldIndex);
-        AddWorldExplanationStep(world, "decision_world_set", world.accepted,
-          (world.accepted ? survivedMsg : inactiveMsg));
+        for (size_t idx = beginIdx; idx < endIdx; idx++)
+        {
+          WorldExplanation& world = result.worldExplanation.worlds[idx];
+          world.accepted = binary_search(
+            pipeline.activeWorldIndices.begin(),
+            pipeline.activeWorldIndices.end(),
+            world.worldIndex);
+          AddWorldExplanationStep(world, "decision_world_set", world.accepted,
+            (world.accepted ? survivedMsg : inactiveMsg));
+        }
+      };
+
+      if (n >= 2048U)
+      {
+        const size_t workers = static_cast<size_t>(
+          max(1U, ResolveAlphaMuWorkerBudget(0, 0)));
+        if (workers > 1U)
+        {
+#if defined(__APPLE__) && defined(DDS_THREADS_GCD)
+          dispatch_apply(workers,
+            dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0),
+            ^(size_t w)
+          {
+            (void) pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+            const size_t beginIdx = (w * n) / workers;
+            const size_t endIdx = ((w + 1U) * n) / workers;
+            annotateSlice(beginIdx, endIdx);
+          });
+          (void) pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#else
+          vector<thread> pool;
+          pool.reserve(workers);
+          for (size_t w = 0U; w < workers; w++)
+          {
+            pool.emplace_back([&, w]()
+            {
+              const size_t beginIdx = (w * n) / workers;
+              const size_t endIdx = ((w + 1U) * n) / workers;
+              annotateSlice(beginIdx, endIdx);
+            });
+          }
+          for (size_t w = 0U; w < pool.size(); w++)
+            pool[w].join();
+#endif
+          return;
+        }
       }
+
+      annotateSlice(0U, n);
     }
 
     bool BetterMuChoice(
@@ -433,6 +475,9 @@ namespace alpha_mu
   AlphaMuSolveResult SolveAlphaMuDecisionPoint(
     const AlphaMuDecisionPointRequest& request)
   {
+#if defined(__APPLE__) && defined(DDS_THREADS_GCD)
+    (void) pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
     ValidateFullDealPBN(request.deal, "decision input deal");
 
     AlphaMuSolveResult result;
@@ -475,12 +520,14 @@ namespace alpha_mu
 
     const HistoryDerivedWorldSpec spec =
       BuildWorldSpecFromDeal(request.deal, request.declarerSeat, history);
-    const BridgeInformationState information = ApplyInformationOverrides(
+    BridgeInformationState information = ApplyInformationOverrides(
       BuildInformationStateFromPlay(request.deal, request.declarerSeat, history,
         request.maxWorlds, request.samplingSeed),
       request.informationOverrides,
       request.maxWorlds,
       request.samplingSeed);
+    if (request.samplingPolicy != ALPHA_MU_SAMPLING_AUTO)
+      information.samplingPolicy = request.samplingPolicy;
     for (unsigned i = 0; i < information.biddingConstraints.size(); i++)
       result.biddingConstraintTexts.push_back(
         ConstraintToString(information.biddingConstraints[i]));
@@ -638,13 +685,16 @@ namespace alpha_mu
 
         const double iterElapsed =
           chrono::duration<double>(chrono::steady_clock::now() - searchStart).count();
-        cout << "  ID depth=" << d
-             << " mu=" << fixed << setprecision(4) << report.rootFront.Mu()
-             << " vectors=" << report.rootFront.vectors.size()
-             << " tt_hits=" << iterStats.hits
-             << " tt_stores=" << iterStats.stores
-             << " elapsed=" << setprecision(3) << iterElapsed << "s"
-             << endl;
+        if (! request.quietConsole)
+        {
+          cout << "  ID depth=" << d
+               << " mu=" << fixed << setprecision(4) << report.rootFront.Mu()
+               << " vectors=" << report.rootFront.vectors.size()
+               << " tt_hits=" << iterStats.hits
+               << " tt_stores=" << iterStats.stores
+               << " elapsed=" << setprecision(3) << iterElapsed << "s"
+               << endl;
+        }
       }
     }
     else
@@ -719,10 +769,10 @@ namespace alpha_mu
         int * const scoresOutPtr = actualScores.data();
         BridgeDDSLeafCache * const cachePtr = &leafCache;
         dispatch_apply(actWorkers,
-          dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+          dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0),
           ^(size_t w)
         {
-          (void) pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+          (void) pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
           SearchExecutionContext actCtx;
           actCtx.ddsThreadId = static_cast<int>(w);
           actCtx.ddsLeafCache = cachePtr;
@@ -731,6 +781,7 @@ namespace alpha_mu
           for (size_t i = begin; i < end; i++)
             scoresOutPtr[i] = ExactBridgeDDSScoreForWorld(actPtr[i].state, 0U, actCtx);
         });
+        (void) pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 #else
         vector<thread> actThreads;
         actThreads.reserve(actWorkers);

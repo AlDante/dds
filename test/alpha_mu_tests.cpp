@@ -11,6 +11,7 @@
 #include "alpha_mu_tests.h"
 
 #include <atomic>
+#include <fstream>
 #include <thread>
 
 namespace alpha_mu
@@ -4031,7 +4032,7 @@ namespace alpha_mu
     bool foundValidWorld = false;
     for (unsigned i = 0; i < state.worlds.size(); i++)
     {
-      if (! ((state.possibleWorlds.bits >> i) & 1ULL))
+      if (! state.possibleWorlds.Has(i))
         continue;
 
       unsigned eastCards = 0;
@@ -5172,7 +5173,7 @@ namespace alpha_mu
     // Verify depth-tagged and bound-tagged TT soundness (C5)
     BridgeTranspositionTable depthTT(64U);
     const unsigned long long sampleHash = HashBridgeState(state);
-    const unsigned long long sampleMask = state.possibleWorlds.bits;
+    const unsigned long long sampleMask = HashWorldMaskTag(state.possibleWorlds);
     depthTT.Store(sampleHash, sampleMask, frontWithTT, 1U, TT_BOUND_EXACT);
     Check(depthTT.Probe(sampleHash, sampleMask, 1U, TT_BOUND_EXACT) != NULL,
       "Depth-1 exact TT entry should hit when probed at depth 1");
@@ -5195,18 +5196,18 @@ namespace alpha_mu
 
   static void TestPhase0ThreadSafetyAndCapacityGuards()
   {
-    // C6: WorldMask capacity guard (>64 worlds rejected in both debug and release)
+    // C6: WorldMask capacity guard (>256 worlds rejected in both debug and release)
     bool caughtOverflow = false;
     try
     {
-      (void) WorldMask::All(65U);
+      (void) WorldMask::All(257U);
     }
     catch (const runtime_error&)
     {
       caughtOverflow = true;
     }
     Check(caughtOverflow,
-      "WorldMask::All(65) should reject world counts above 64");
+      "WorldMask::All(257) should reject world counts above 256");
 
     // C1, C2: Concurrent InitZobrist + HashBridgeState + 8-worker SolveBoard
     SetMaxThreads(8);
@@ -5482,7 +5483,9 @@ namespace alpha_mu
       Check(binA.Dominates(binB) && ! binB.Dominates(binA),
         "Binary OutcomeVector::Dominates should enforce bitmask subset dominance");
       const OutcomeVector minAB = binA.MinWith(binB);
-      Check(minAB.isBinary && minAB.winBits == winB && minAB.valid.bits == validA,
+      Check(minAB.isBinary &&
+            minAB.winWords[0] == winB &&
+            minAB.valid == WorldMask(wc, validA),
         "Binary OutcomeVector::MinWith should compute bitwise win intersection");
       ParetoFront binFront(wc);
       binFront.Insert(binA);
@@ -5922,6 +5925,140 @@ namespace alpha_mu
     }
   }
 
+
+  static void TestPhase5DDSMultiWorldSlotCacheAndPipeline()
+  {
+    SetMaxThreads(0);
+
+    // 1. Verify NEON OutcomeVector::MakeBinary across partial/full 1..64 world counts.
+    for (unsigned wc = 1U; wc <= 64U; wc++)
+    {
+      const std::uint64_t validMask =
+        (wc == 64U ? ~0ULL : ((1ULL << wc) - 1ULL));
+      const std::uint64_t pattern =
+        0xA55A3C96E71D4B28ULL & validMask;
+      const OutcomeVector bin = OutcomeVector::MakeBinary(wc, validMask, pattern);
+      Check(bin.isBinary && bin.valid.count == wc && bin.winWords[0] == pattern,
+        "OutcomeVector::MakeBinary must preserve valid/winBits metadata");
+      for (unsigned i = 0U; i < wc; i++)
+      {
+        const int expected = ((pattern >> i) & 1ULL) != 0ULL ? 1 : 0;
+        Check(bin.values[i] == expected,
+          "OutcomeVector::MakeBinary NEON expansion must match bitmask bit-by-bit");
+      }
+    }
+
+    // 2. Stress 64-slot per-thread DealTableCache LRU eviction (>64 distinct worlds = 72 worlds),
+    //    sub-deal superset hits, disjoint-union sibling branches, mid-trick (handRelFirst > 0)
+    //    interleaving, trump changes, and FreeMemory() cache clearing on thread 0.
+    HandFileData playData;
+    LoadHandFile(ResolvePath(kAlphaMuPlayHandFile), playData);
+    Check(playData.number >= 3,
+      "Phase 5 test expects hands/alpha_mu_play.txt to contain at least 3 boards");
+
+    const dealPBN& board2 = playData.dealList[1];
+    const playTracePBN& trace2 = playData.playList[1];
+    const int declarer2 = (board2.first + 3) % 4;
+    const vector<PlayHistoryEvent> history2 = ParsePBNPlayHistory(
+      trace2, board2.first, (board2.trump == 4 ? -1 : board2.trump));
+    Check(history2.size() >= 28U,
+      "Phase 5 test expects board 2 play trace to have >= 28 cards");
+    const vector<PlayHistoryEvent> prefix24(
+      history2.begin(), history2.begin() + 24);
+    const HistoryDerivedWorldSpec spec2 = BuildWorldSpecFromDeal(
+      board2, declarer2, prefix24);
+    BridgeInformationState info2 = BuildInformationStateFromPlay(
+      board2, declarer2, prefix24, 0U, 42U);
+    const HistoryDerivedConstructionResult constructed2 =
+      ConstructCandidateWorldsFromHistory(spec2, info2);
+    Check(constructed2.worlds.size() >= 80U,
+      "Phase 5 test expects >= 80 candidate worlds on board 2 to exercise 64-slot LRU eviction");
+
+    vector<deal> worldDeals;
+    worldDeals.reserve(72U);
+    vector<int> coldExactScores(72U, -1);
+    vector<int> coldTargetScores(72U, -1);
+
+    for (unsigned i = 0U; i < 72U; i++)
+    {
+      BridgeState st;
+      st.worlds.push_back(constructed2.worlds[i]);
+      st.possibleWorlds = WorldMask::All(1U);
+      st.playerToMove = history2[24].player;
+      st.trickLeader = history2[24].player;
+      st.leadSuit = -1;
+      st.trumpSuit = (board2.trump == 4 ? -1 : board2.trump);
+      const deal dl = MakeDDSDeal(st, st.worlds[0]);
+      worldDeals.push_back(dl);
+
+      FreeMemory();
+      SetMaxThreads(0);
+      futureTricks futExact = {};
+      Check(SolveBoard(dl, -1, 1, 1, &futExact, 0) == RETURN_NO_FAULT,
+        "Cold exact SolveBoard must succeed");
+      coldExactScores[i] = futExact.score[0];
+
+      FreeMemory();
+      SetMaxThreads(0);
+      futureTricks futTarget = {};
+      Check(SolveBoard(dl, 4, 1, 1, &futTarget, 0) == RETURN_NO_FAULT,
+        "Cold zero-window SolveBoard must succeed");
+      coldTargetScores[i] = futTarget.score[0];
+    }
+
+    // Also construct a mid-trick deal (1 card on table) from world 0 to interleave with slot-cached calls.
+    BridgeState midState;
+    midState.worlds.push_back(constructed2.worlds[0]);
+    midState.possibleWorlds = WorldMask::All(1U);
+    midState.playerToMove = history2[24].player;
+    midState.trickLeader = history2[24].player;
+    midState.leadSuit = -1;
+    midState.trumpSuit = (board2.trump == 4 ? -1 : board2.trump);
+    const vector<BridgeMove> w0Moves = GenerateBridgeMoves(midState);
+    Check(! w0Moves.empty(), "World 0 must have legal moves for mid-trick interleaving");
+    const BridgeState afterOneCard = PlayBridgeMove(midState, w0Moves[0]);
+    const deal midTrickDeal = MakeDDSDeal(afterOneCard, afterOneCard.worlds[0]);
+    FreeMemory();
+    SetMaxThreads(0);
+    futureTricks coldMidFut = {};
+    Check(SolveBoard(midTrickDeal, -1, 1, 1, &coldMidFut, 0) == RETURN_NO_FAULT,
+      "Cold mid-trick SolveBoard must succeed");
+
+    // Now hammer all 72 worlds across multiple passes on thread 0 WITHOUT FreeMemory(),
+    // interleaving mid-trick calls and trump changes!
+    for (unsigned pass = 0U; pass < 3U; pass++)
+    {
+      for (unsigned i = 0U; i < 72U; i++)
+      {
+        const unsigned idx = (pass == 1U ? (71U - i) : i);
+        futureTricks warmExact = {};
+        Check(SolveBoard(worldDeals[idx], -1, 1, 1, &warmExact, 0) == RETURN_NO_FAULT &&
+              warmExact.score[0] == coldExactScores[idx],
+          "Slot-cached + TT-retained exact SolveBoard must match cold SolveBoard across 72 worlds");
+
+        futureTricks warmTarget = {};
+        Check(SolveBoard(worldDeals[idx], 4, 1, 1, &warmTarget, 0) == RETURN_NO_FAULT &&
+              warmTarget.score[0] == coldTargetScores[idx],
+          "Slot-cached + TT-retained zero-window SolveBoard must match cold SolveBoard across 72 worlds");
+
+        if ((i & 15U) == 7U)
+        {
+          futureTricks warmMid = {};
+          Check(SolveBoard(midTrickDeal, -1, 1, 1, &warmMid, 0) == RETURN_NO_FAULT &&
+                warmMid.score[0] == coldMidFut.score[0],
+            "Interleaved mid-trick SolveBoard must not corrupt cached trick-boundary world slots");
+        }
+      }
+
+      // Switch trump strain between passes to verify ResetMemory(TT_RESET_NEW_TRUMP) + slot reuse.
+      deal altTrumpDeal = worldDeals[0];
+      altTrumpDeal.trump = (altTrumpDeal.trump + 1) % 5;
+      futureTricks altFut = {};
+      Check(SolveBoard(altTrumpDeal, -1, 1, 1, &altFut, 0) == RETURN_NO_FAULT,
+        "Trump-switched SolveBoard between cached passes must succeed");
+    }
+  }
+
   void TestIterativeDeepeningDepth3()
   {
     // Board 1 from alpha_mu_play.txt with an 8-trick (32-card) prefix,
@@ -6201,6 +6338,280 @@ namespace alpha_mu
   }
 
 
+  static void TestPhase6ExpandedWorldSetStratifiedSamplingAnd256Worlds()
+  {
+    // 1. 256-world WorldMask multi-word bitwise invariants across all 4 64-bit words
+    {
+      const WorldMask m128 = WorldMask::All(128U);
+      const WorldMask m200 = WorldMask::All(200U);
+      const WorldMask m256 = WorldMask::All(256U);
+      Check(m128.PopCount() == 128U && m200.PopCount() == 200U &&
+            m256.PopCount() == 256U,
+        "WorldMask::All should support 128, 200, and 256 worlds cleanly");
+      Check(m200.Has(0U) && m200.Has(63U) && m200.Has(64U) &&
+            m200.Has(127U) && m200.Has(128U) && m200.Has(199U) &&
+            ! m200.Has(200U),
+        "WorldMask::Has should track exact bit boundaries across 64-bit words");
+
+      WorldMask sparse = WorldMask::None(256U);
+      const unsigned probeWorlds[] = { 0U, 63U, 64U, 127U, 128U, 191U, 192U, 255U };
+      for (unsigned k = 0U; k < sizeof(probeWorlds) / sizeof(probeWorlds[0]); k++)
+        sparse.SetBit(probeWorlds[k]);
+      Check(sparse.PopCount() == 8U && sparse.FirstSetWorld() == 0U &&
+            sparse.IsSubsetOf(m256),
+        "Multi-word WorldMask SetBit/PopCount/IsSubsetOf should handle all 4 words");
+
+      unsigned visitedCount = 0U;
+      sparse.ForEachWorld([&](const unsigned w)
+      {
+        Check(w == probeWorlds[visitedCount],
+          "WorldMask::ForEachWorld should visit set worlds in ascending index order");
+        visitedCount++;
+      });
+      Check(visitedCount == 8U,
+        "WorldMask::ForEachWorld should visit all 8 boundary worlds");
+    }
+
+    // 2. 256-world OutcomeVector & ParetoFront (NEON int8_t[256] + 4-word binary front)
+    {
+      const unsigned wc = 256U;
+      const WorldMask all = WorldMask::All(wc);
+      OutcomeVector vecHi(wc);
+      OutcomeVector vecLo(wc);
+      vecHi.valid = all;
+      vecLo.valid = all;
+      for (unsigned w = 0U; w < wc; w++)
+      {
+        vecHi.values[w] = static_cast<std::int8_t>((w % 7U) + 5U);
+        vecLo.values[w] = static_cast<std::int8_t>((w % 7U) + (w == 211U ? 4U : 5U));
+      }
+      Check(vecHi.Dominates(vecLo) && ! vecLo.Dominates(vecHi),
+        "256-world NEON OutcomeVector::Dominates should detect strict dominance in word 3 (world 211)");
+
+      Check(alignof(OutcomeVector) == 128U,
+        "OutcomeVector must be aligned to 128-byte Apple Silicon L1/L2 cache lines");
+      const OutcomeVector minVec = vecHi.MinWith(vecLo);
+      Check(minVec.values[211U] == vecLo.values[211U] &&
+            minVec.values[211U] == 5 &&
+            minVec.values[255U] == vecHi.values[255U],
+        "256-world NEON OutcomeVector::MinWith should compute lane-wise minima across all 256 worlds");
+
+      WorldMask winHi = all;
+      WorldMask winLo = all;
+      winLo.ClearBit(195U);
+      const OutcomeVector binHi = OutcomeVector::MakeBinary(wc, all, winHi);
+      const OutcomeVector binLo = OutcomeVector::MakeBinary(wc, all, winLo);
+      Check(binHi.Dominates(binLo) && ! binLo.Dominates(binHi),
+        "256-world binary OutcomeVector::Dominates should handle bit 195 in word 3");
+      ParetoFront pf(wc);
+      pf.Insert(binLo);
+      Check(! pf.WinsAll(all),
+        "ParetoFront::WinsAll should return false when world 195 is un-won");
+      pf.Insert(binHi);
+      Check(pf.vectors.size() == 1U && pf.WinsAll(all) && fabs(pf.Mu() - 1.0) < 1e-12,
+        "ParetoFront::Insert should prune dominated 256-world vector and satisfy WinsAll");
+    }
+
+    // 3. Stratified Defender Shape + Honor-Class Sampling vs Hash-Stride + Determinism
+    {
+      HandFileData data;
+      LoadHandFile("hands/list100.txt", data);
+      Check(data.number >= 1,
+        "Phase 6 test expects at least 1 board in hands/list100.txt");
+
+      const dealPBN& dl = data.dealList[0];
+      const int declarerSeat = (dl.first + 3) % 4;
+      const int trumpSuit = (dl.trump == 4 ? -1 : dl.trump);
+      const vector<PlayHistoryEvent> fullHistory =
+        ParsePBNPlayHistory(data.playList[0], dl.first, trumpSuit);
+      const vector<PlayHistoryEvent> prefixHistory(
+        fullHistory.begin(),
+        fullHistory.begin() + static_cast<ptrdiff_t>(min<size_t>(16U, fullHistory.size())));
+
+      const HistoryDerivedWorldSpec spec =
+        BuildWorldSpecFromDeal(dl, declarerSeat, prefixHistory);
+      BridgeInformationState infoBase =
+        BuildInformationStateFromPlay(dl, declarerSeat, prefixHistory, 0U, 42U);
+      HistoryDerivedConstructionResult rawConstructed =
+        ConstructCandidateWorldsFromHistory(spec, infoBase);
+      Check(rawConstructed.worlds.size() > 160U,
+        "Phase 6 prefix-16 test board should construct > 160 candidate worlds");
+
+      BridgeInformationState infoStrat(infoBase);
+      infoStrat.sampleLimit = 128U;
+      infoStrat.samplingSeed = 42U;
+      infoStrat.samplingPolicy = ALPHA_MU_SAMPLING_STRATIFIED;
+      infoStrat.followSuitConstraints = CollectFollowSuitConstraints(infoStrat);
+      infoStrat.deriveFollowSuitConstraints = false;
+      infoStrat.playHistory.clear();
+      infoStrat.currentTrickHistory.clear();
+
+      BridgeInformationState infoHash(infoStrat);
+      infoHash.samplingPolicy = ALPHA_MU_SAMPLING_HASH_STRIDE;
+
+      vector<ParsedWorld> copyA(rawConstructed.worlds);
+      vector<ParsedWorld> copyB(rawConstructed.worlds);
+      vector<ParsedWorld> copyH(rawConstructed.worlds);
+      const DecisionWorldPipelineResult pipeStrat1 =
+        BuildDecisionWorldPipeline(std::move(copyA), infoStrat);
+      const DecisionWorldPipelineResult pipeStrat2 =
+        BuildDecisionWorldPipeline(std::move(copyB), infoStrat);
+      const DecisionWorldPipelineResult pipeHash =
+        BuildDecisionWorldPipeline(std::move(copyH), infoHash);
+
+      Check(pipeStrat1.activeWorlds.size() == 128U &&
+            pipeStrat1.activeWorldIndices == pipeStrat2.activeWorldIndices,
+        "Stratified 128-world sampling must select exact sampleLimit deterministically");
+
+      const auto countShapeHonorStrata = [](const vector<ParsedWorld>& worlds, int declSeat)
+      {
+        const int lho = (declSeat + 1) & 3;
+        set<std::uint64_t> strata;
+        for (size_t i = 0U; i < worlds.size(); i++)
+        {
+          std::uint64_t key = 0ULL;
+          for (int s = 0; s < 4; s++)
+          {
+            const string& cards = worlds[i].suits[lho][s];
+            unsigned topHon = 0U;
+            for (size_t c = 0U; c < cards.size(); c++)
+            {
+              if (cards[c] == 'A' || cards[c] == 'K' || cards[c] == 'Q')
+                topHon++;
+            }
+            key = (key << 8U) |
+              (static_cast<std::uint64_t>(cards.size() & 0xFU) << 4U) |
+              static_cast<std::uint64_t>(topHon & 0xFU);
+          }
+          strata.insert(key);
+        }
+        return strata.size();
+      };
+
+      const size_t stratStrata =
+        countShapeHonorStrata(pipeStrat1.activeWorlds, declarerSeat);
+      const size_t hashStrata =
+        countShapeHonorStrata(pipeHash.activeWorlds, declarerSeat);
+      Check(stratStrata >= hashStrata,
+        "Stratified defender shape+honor sampling should cover at least as many distinct strata as hash-stride");
+
+      // 4. End-to-end >64-world (128-world and 200-world) search + SolveAlphaMuDecisionPoint parity
+      AlphaMuDecisionPointRequest req128;
+      req128.deal = dl;
+      req128.declarerSeat = declarerSeat;
+      req128.contractLevel = 3;
+      req128.playHistory = fullHistory;
+      req128.prefixCards = 28; // 6 tricks left
+      req128.depth = 1;
+      req128.maxWorlds = 128U;
+      req128.samplingSeed = 42U;
+      req128.samplingPolicy = ALPHA_MU_SAMPLING_STRATIFIED;
+      req128.objective = ALPHA_MU_OBJECTIVE_CONTRACT_TARGET;
+      req128.maxWorkers = 8;
+
+      const AlphaMuSolveResult res128 = SolveAlphaMuDecisionPoint(req128);
+      Check(res128.valid && res128.survivingWorldCount > 64U &&
+            res128.survivingWorldCount <= 128U,
+        "SolveAlphaMuDecisionPoint should solve >64 surviving worlds cleanly with stratified sampling");
+
+      AlphaMuDecisionPointRequest req200(req128);
+      req200.prefixCards = 20;
+      req200.maxWorlds = 200U;
+      req200.objective = ALPHA_MU_OBJECTIVE_EXACT_TRICKS;
+      const AlphaMuSolveResult res200 = SolveAlphaMuDecisionPoint(req200);
+      Check(res200.valid && res200.survivingWorldCount == 200U,
+        "SolveAlphaMuDecisionPoint should solve 200 surviving worlds in exact_tricks mode");
+
+      // Verify exact parity between no-TT serial search and TT + YBWC search on 128 worlds
+      BridgeState state128 = MakeBridgeStateFromPartialInformation(
+        dl, declarerSeat, prefixHistory, 128U, 42U);
+      Check(state128.possibleWorlds.count == 128U &&
+            state128.possibleWorlds.PopCount() == 128U,
+        "MakeBridgeStateFromPartialInformation should populate all 128 worlds");
+
+      SearchExecutionContext serialCtx;
+      EnableDefaultDecisionPointBridgeSearchControls(serialCtx);
+      serialCtx.parallelMode = ALPHA_MU_PARALLEL_SERIAL;
+      serialCtx.rootWorkers = 1;
+      serialCtx.leafWorkers = 8;
+      const ParetoFront frontNoTT = SearchBridgeState(state128, 1, serialCtx);
+
+      BridgeTranspositionTable tt128(1U << 16);
+      BridgeTTStats stats128;
+      SearchExecutionContext parCtx(serialCtx);
+      parCtx.parallelMode = ALPHA_MU_PARALLEL_ROOT;
+      parCtx.rootWorkers = 8;
+      const ParetoFront frontParTT = SearchBridgeStateWithTT(
+        state128, 1, parCtx, &tt128, &stats128);
+      Check(fabs(frontNoTT.Mu() - frontParTT.Mu()) < 1e-9,
+        "128-world SearchBridgeState (serial no-TT) and SearchBridgeStateWithTT (8-worker YBWC) must match Mu()");
+
+      // 5. Structured JSON reporting & JSON constraint/plausibility loading
+      const string json128 = FormatAlphaMuSolveResultJSON(res128);
+      Check(json128.find("\"valid\": true") != string::npos &&
+            json128.find("\"chosen_move\":") != string::npos &&
+            json128.find("\"candidate_moves\": [") != string::npos &&
+            json128.find("\"objective\":") != string::npos,
+        "FormatAlphaMuSolveResultJSON should emit structured RFC 8259 JSON fields");
+
+      const vector<AlphaMuSolveResult> batchRes = { res128, res200 };
+      const string jsonBatch = FormatAlphaMuSolveResultsJSON(batchRes);
+      Check(! jsonBatch.empty() && jsonBatch.front() == '[' && jsonBatch.back() == ']',
+        "FormatAlphaMuSolveResultsJSON should wrap multi-board results in a JSON array");
+
+      const string tmpJsonPath = "/tmp/alpha_mu_phase6_constraints_test.json";
+      {
+        ofstream jf(tmpJsonPath.c_str());
+        Check(jf.is_open(), "should be able to write temporary JSON constraints file");
+        jf << "{\n"
+           << "  \"constraints\": [\n"
+           << "    \"min_hcp:E:10\",\n"
+           << "    { \"kind\": \"max_length\", \"seat\": \"W\", \"suit\": \"S\", \"value\": 6 }\n"
+           << "  ],\n"
+           << "  \"plausibility\": [\n"
+           << "    { \"weight\": 3, \"constraint\": \"balanced:E\", \"label\": \"East balanced\" }\n"
+           << "  ]\n"
+           << "}\n";
+      }
+      vector<WorldConstraint> loadedConstraints;
+      vector<WorldPlausibilityHint> loadedHints;
+      LoadAlphaMuConstraintsJSON(tmpJsonPath, loadedConstraints, loadedHints);
+      remove(tmpJsonPath.c_str());
+      Check(loadedConstraints.size() == 2U && loadedHints.size() == 1U &&
+            loadedHints[0].weight == 3 && loadedHints[0].label == "East balanced",
+        "LoadAlphaMuConstraintsJSON should parse both string and object constraints plus plausibility hints");
+
+      // 6. Multi-board PBN loading (LoadPBNBoardRecords)
+      const string tmpPbnPath = "/tmp/alpha_mu_phase6_multiboard_test.pbn";
+      {
+        ofstream pf(tmpPbnPath.c_str());
+        Check(pf.is_open(), "should be able to write temporary multi-board PBN file");
+        pf << "[Event \"Test\"]\n"
+           << "[Board \"1\"]\n"
+           << "[Declarer \"S\"]\n"
+           << "[Contract \"3NT\"]\n"
+           << "[Deal \"N:QJ6.K652.J85.T98 873.J97.AT764.Q4 K5.T83.KQ9.A7652 AT942.AQ4.32.KJ3\"]\n"
+           << "[Play \"W\"]\n"
+           << "S4 SJ S3 S5\n\n"
+           << "[Event \"Test\"]\n"
+           << "[Board \"2\"]\n"
+           << "[Declarer \"N\"]\n"
+           << "[Contract \"4S\"]\n"
+           << "[Deal \"N:QJ6.K652.J85.T98 873.J97.AT764.Q4 K5.T83.KQ9.A7652 AT942.AQ4.32.KJ3\"]\n"
+           << "[Play \"E\"]\n"
+           << "S3 S5 SA S6\n";
+      }
+      const vector<PBNBoardRecord> loadedBoards = LoadPBNBoardRecords(tmpPbnPath);
+      remove(tmpPbnPath.c_str());
+      Check(loadedBoards.size() == 2U &&
+            loadedBoards[0].boardLabel == "1" && loadedBoards[0].declarerSeat == 2 &&
+            loadedBoards[1].boardLabel == "2" && loadedBoards[1].declarerSeat == 0 &&
+            loadedBoards[0].playHistory.size() == 4U && loadedBoards[1].playHistory.size() == 4U,
+        "LoadPBNBoardRecords should load all boards cleanly from a multi-board PBN file");
+    }
+  }
+
+
   void TestDebugWorldMaskCapacityAssertion()
   {
 #ifdef NDEBUG
@@ -6230,7 +6641,7 @@ namespace alpha_mu
     const string output = ReadWholeFile(outputPath);
     remove(outputPath.c_str());
     Check(output.find(
-      "GeneratePossibleWorlds requires at most 64 worlds because WorldMask is backed by one 64-bit word") != string::npos,
+      "GeneratePossibleWorlds requires at most 256 worlds because WorldMask is backed by four 64-bit words") != string::npos,
       "debug-only world-mask assertion regression should report the expected capacity invariant message");
 #endif
   }
@@ -6241,7 +6652,7 @@ namespace alpha_mu
 #ifdef NDEBUG
     Fail("debug_assert_worldmask_capacity mode is only available in debug builds");
 #else
-    vector<ParsedWorld> worlds(65);
+    vector<ParsedWorld> worlds(257);
     BridgeInformationState information;
     GeneratePossibleWorlds(worlds, information, NULL);
     Fail("debug_assert_worldmask_capacity mode should have failed before returning");
@@ -6348,6 +6759,8 @@ namespace alpha_mu
        {"Phase 2 FastBridgeState, incremental Zobrist, and NEON fronts OK", &TestPhase2FastBridgeStateAndNEONFronts},
        {"Phase 3 contract-target, card equivalence, and pruning OK", &TestPhase3ContractTargetEquivalenceAndPruning},
        {"Phase 4 YBWC parallel root, worker budget, and sharded TT OK", &TestPhase4YBWCRootParallelAndShardedTT},
+       {"Phase 5 DDS 64-slot table cache, NEON MakeBinary, and pipeline OK", &TestPhase5DDSMultiWorldSlotCacheAndPipeline},
+       {"Phase 6 256-world capacity and stratified sampling OK", &TestPhase6ExpandedWorldSetStratifiedSamplingAnd256Worlds},
        {"bridge DDS endgame oracle OK", &TestBridgeDDSOracleEndgames},
        {"iterative deepening depth-3 OK", &TestIterativeDeepeningDepth3},
          {"malformed PBN loading rejection OK", &TestLoadPBNBoardRecordRejectsMalformedDeal},

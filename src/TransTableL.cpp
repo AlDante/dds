@@ -84,6 +84,7 @@
 */
 
 
+#include <cstdint>
 #include <new>
 #include <iomanip>
 #include <mutex>
@@ -136,9 +137,15 @@ TransTableL::TransTableL()
   pageStats.lastCurrent = 0;
 
   TTInUse = 0;
+  aggr = defaultAggr;
   for (int t = 0; t < TT_TRICKS; t++)
+  {
     for (int h = 0; h < DDS_HANDS; h++)
+    {
       TTroot[t][h] = nullptr;
+      TTrootRaw[t][h] = nullptr;
+    }
+  }
 }
 
 
@@ -191,64 +198,109 @@ void TransTableL::SetConstants()
 }
 
 
-void TransTableL::Init(const int handLookup[][15])
+void TransTableL::BuildAggrTable(
+  aggrType * targetAggr,
+  const int handLookup[][15])
 {
-  // This is very similar to SetConstants, except that it
-  // happens with actual cards. It also makes sense to
-  // keep a record of aggrRanks for each suit. These are
-  // only used later for xorSet.
-
-  unsigned int topBitRank = 1;
-  unsigned int topBitNo = 2;
-  aggrType * ap;
+  unsigned shiftedHand[15][DDS_SUITS];
+  for (int r = 2; r <= 14; r++)
+  {
+    for (int s = 0; s < DDS_SUITS; s++)
+      shiftedHand[r][s] = static_cast<unsigned>(handLookup[s][r]) << 24;
+  }
 
   for (int s = 0; s < DDS_SUITS; s++)
   {
-    aggr[0].aggrRanks[s] = 0;
-    aggr[0].aggrBytes[s][0] = 0;
-    aggr[0].aggrBytes[s][1] = 0;
-    aggr[0].aggrBytes[s][2] = 0;
-    aggr[0].aggrBytes[s][3] = 0;
+    targetAggr[0].aggrRanks[s] = 0;
+    targetAggr[0].aggrBytes[s][0] = 0;
+    targetAggr[0].aggrBytes[s][1] = 0;
+    targetAggr[0].aggrBytes[s][2] = 0;
+    targetAggr[0].aggrBytes[s][3] = 0;
   }
+
+  unsigned int topBitRank = 1;
+  unsigned int topBitNo = 2;
 
   for (unsigned ind = 1; ind < 8192; ind++)
   {
     if (ind >= (topBitRank << 1))
     {
-      /* Next top bit */
       topBitRank <<= 1;
       topBitNo++;
     }
 
-    aggr[ind] = aggr[ind ^ topBitRank];
-    ap = &aggr[ind];
+    const aggrType& prev = targetAggr[ind ^ topBitRank];
+    aggrType * ap = &targetAggr[ind];
 
-    for (int s = 0; s < DDS_SUITS; s++)
-    {
-      ap->aggrRanks[s] = ap->aggrRanks[s] >> 2 |
-                          static_cast<unsigned>(handLookup[s][topBitNo] << 24);
-    }
+    const unsigned r0 = (prev.aggrRanks[0] >> 2) | shiftedHand[topBitNo][0];
+    const unsigned r1 = (prev.aggrRanks[1] >> 2) | shiftedHand[topBitNo][1];
+    const unsigned r2 = (prev.aggrRanks[2] >> 2) | shiftedHand[topBitNo][2];
+    const unsigned r3 = (prev.aggrRanks[3] >> 2) | shiftedHand[topBitNo][3];
 
-    ap->aggrBytes[0][0] = (ap->aggrRanks[0] << 6) & 0xff000000;
-    ap->aggrBytes[0][1] = (ap->aggrRanks[0] << 14) & 0xff000000;
-    ap->aggrBytes[0][2] = (ap->aggrRanks[0] << 22) & 0xff000000;
-    ap->aggrBytes[0][3] = (ap->aggrRanks[0] << 30) & 0xff000000;
+    ap->aggrRanks[0] = r0;
+    ap->aggrRanks[1] = r1;
+    ap->aggrRanks[2] = r2;
+    ap->aggrRanks[3] = r3;
 
-    ap->aggrBytes[1][0] = (ap->aggrRanks[1] >> 2) & 0x00ff0000;
-    ap->aggrBytes[1][1] = (ap->aggrRanks[1] << 6) & 0x00ff0000;
-    ap->aggrBytes[1][2] = (ap->aggrRanks[1] << 14) & 0x00ff0000;
-    ap->aggrBytes[1][3] = (ap->aggrRanks[1] << 22) & 0x00ff0000;
+    ap->aggrBytes[0][0] = (r0 << 6) & 0xff000000U;
+    ap->aggrBytes[0][1] = (r0 << 14) & 0xff000000U;
+    ap->aggrBytes[0][2] = (r0 << 22) & 0xff000000U;
+    ap->aggrBytes[0][3] = (r0 << 30) & 0xff000000U;
 
-    ap->aggrBytes[2][0] = (ap->aggrRanks[2] >> 10) & 0x0000ff00;
-    ap->aggrBytes[2][1] = (ap->aggrRanks[2] >> 2) & 0x0000ff00;
-    ap->aggrBytes[2][2] = (ap->aggrRanks[2] << 6) & 0x0000ff00;
-    ap->aggrBytes[2][3] = (ap->aggrRanks[2] << 14) & 0x0000ff00;
+    ap->aggrBytes[1][0] = (r1 >> 2) & 0x00ff0000U;
+    ap->aggrBytes[1][1] = (r1 << 6) & 0x00ff0000U;
+    ap->aggrBytes[1][2] = (r1 << 14) & 0x00ff0000U;
+    ap->aggrBytes[1][3] = (r1 << 22) & 0x00ff0000U;
 
-    ap->aggrBytes[3][0] = (ap->aggrRanks[3] >> 18) & 0x000000ff;
-    ap->aggrBytes[3][1] = (ap->aggrRanks[3] >> 10) & 0x000000ff;
-    ap->aggrBytes[3][2] = (ap->aggrRanks[3] >> 2) & 0x000000ff;
-    ap->aggrBytes[3][3] = (ap->aggrRanks[3] << 6) & 0x000000ff;
+    ap->aggrBytes[2][0] = (r2 >> 10) & 0x0000ff00U;
+    ap->aggrBytes[2][1] = (r2 >> 2) & 0x0000ff00U;
+    ap->aggrBytes[2][2] = (r2 << 6) & 0x0000ff00U;
+    ap->aggrBytes[2][3] = (r2 << 14) & 0x0000ff00U;
+
+    ap->aggrBytes[3][0] = (r3 >> 18) & 0x000000ffU;
+    ap->aggrBytes[3][1] = (r3 >> 10) & 0x000000ffU;
+    ap->aggrBytes[3][2] = (r3 >> 2) & 0x000000ffU;
+    ap->aggrBytes[3][3] = (r3 << 6) & 0x000000ffU;
   }
+}
+
+
+void TransTableL::Init(const int handLookup[][15])
+{
+  aggr = defaultAggr;
+  BuildAggrTable(defaultAggr, handLookup);
+}
+
+
+void TransTableL::InitUncached(const int handLookup[][15])
+{
+  aggr = defaultAggr;
+  BuildAggrTable(defaultAggr, handLookup);
+}
+
+
+void TransTableL::InitAndBindSlot(
+  const unsigned slot,
+  const int handLookup[][15])
+{
+  if (slot >= kMaxAggrSlots)
+  {
+    InitUncached(handLookup);
+    return;
+  }
+
+  if (! slotAggr[slot])
+    slotAggr[slot].reset(new aggrType[8192]);
+
+  aggr = slotAggr[slot].get();
+  BuildAggrTable(aggr, handLookup);
+}
+
+
+void TransTableL::BindSlot(const unsigned slot)
+{
+  if (slot < kMaxAggrSlots && slotAggr[slot])
+    aggr = slotAggr[slot].get();
 }
 
 
@@ -286,15 +338,19 @@ void TransTableL::MakeTT()
     {
       for (int h = 0; h < DDS_HANDS; h++)
       {
-        TTroot[t][h] = static_cast<distHashType *>
-                       (malloc(256 * sizeof(distHashType)));
+        void * raw = malloc(256 * sizeof(distHashType) + 127U);
 
-        if (TTroot[t][h] == nullptr)
+        if (raw == nullptr)
         {
           // Release the roots acquired so far so MakeTT can be retried.
           TransTableL::ReleaseTT();
           throw std::bad_alloc();
         }
+
+        TTrootRaw[t][h] = raw;
+        const std::uintptr_t aligned =
+          (reinterpret_cast<std::uintptr_t>(raw) + 127U) & ~static_cast<std::uintptr_t>(127U);
+        TTroot[t][h] = reinterpret_cast<distHashType *>(aligned);
       }
     }
   }
@@ -331,10 +387,11 @@ void TransTableL::ReleaseTT()
   {
     for (int h = 0; h < DDS_HANDS; h++)
     {
-      if (TTroot[t][h] == nullptr)
+      if (TTrootRaw[t][h] == nullptr)
         continue;
 
-      free(TTroot[t][h]);
+      free(TTrootRaw[t][h]);
+      TTrootRaw[t][h] = nullptr;
       TTroot[t][h] = nullptr;
     }
   }
@@ -408,6 +465,10 @@ void TransTableL::ReturnAllMemory()
   pageStats.lastCurrent = 0;
 
   TransTableL::ReleaseTT();
+
+  for (unsigned s = 0U; s < kMaxAggrSlots; s++)
+    slotAggr[s].reset();
+  aggr = defaultAggr;
 
   return;
 }
@@ -706,10 +767,13 @@ nodeCardsType const * TransTableL::Lookup(
   int hashkey = hash8(handDist);
 
   bool empty;
-  lastBlockSeen[tricks][hand] =
+  winBlockType * bp =
     LookupSuit(&TTroot[tricks][hand][hashkey], suitLengths, empty);
+  lastBlockSeen[tricks][hand] = bp;
   if (empty)
     return nullptr;
+
+  __builtin_prefetch(bp, 0, 3);
 
   // If that worked, look up cards.
   unsigned * ab0 = aggr[ aggrTarget[0] ].aggrBytes[0];
@@ -723,8 +787,7 @@ nodeCardsType const * TransTableL::Lookup(
   TTentry.topSet3 = ab0[2] | ab1[2] | ab2[2] | ab3[2];
   TTentry.topSet4 = ab0[3] | ab1[3] | ab2[3] | ab3[3];
 
-  return TransTableL::LookupCards(TTentry,
-    lastBlockSeen[tricks][hand], limit, lowerFlag);
+  return TransTableL::LookupCards(TTentry, bp, limit, lowerFlag);
 }
 
 

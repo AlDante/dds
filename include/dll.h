@@ -168,6 +168,42 @@
 #define RETURN_CHUNK_SIZE -301
 #define TEXT_CHUNK_SIZE "Chunk size is less than 1"
 
+// AlphaMu*()
+#define RETURN_ALPHA_MU_FAULT -401
+#define TEXT_ALPHA_MU_FAULT "Alpha-mu input or configuration error"
+
+#define RETURN_ALPHA_MU_NO_WORLDS -402
+#define TEXT_ALPHA_MU_NO_WORLDS "No worlds survived alpha-mu filtering"
+
+#define DDS_ALPHA_MU_MAX_MOVES 52
+#define DDS_ALPHA_MU_MAX_WORLDS 256
+#define DDS_ALPHA_MU_MAX_CONSTRAINTS 64
+#define DDS_ALPHA_MU_MAX_HINTS 32
+
+#define DDS_ALPHA_MU_POLICY_MU 0
+#define DDS_ALPHA_MU_POLICY_WEIGHTED 1
+
+#define DDS_ALPHA_MU_OBJECTIVE_EXACT_TRICKS 0
+#define DDS_ALPHA_MU_OBJECTIVE_CONTRACT_TARGET 1
+
+#define DDS_ALPHA_MU_SAMPLING_AUTO 0
+#define DDS_ALPHA_MU_SAMPLING_CANONICAL 1
+#define DDS_ALPHA_MU_SAMPLING_STRATIFIED 2
+
+#define DDS_ALPHA_MU_CONSTRAINT_HAS_CARD 0
+#define DDS_ALPHA_MU_CONSTRAINT_NOT_HAS_CARD 1
+#define DDS_ALPHA_MU_CONSTRAINT_VOID_SUIT 2
+#define DDS_ALPHA_MU_CONSTRAINT_MIN_LENGTH 3
+#define DDS_ALPHA_MU_CONSTRAINT_MAX_LENGTH 4
+#define DDS_ALPHA_MU_CONSTRAINT_MIN_HCP 5
+#define DDS_ALPHA_MU_CONSTRAINT_MAX_HCP 6
+#define DDS_ALPHA_MU_CONSTRAINT_BALANCED 7
+#define DDS_ALPHA_MU_CONSTRAINT_HAND_TYPE 8
+#define DDS_ALPHA_MU_CONSTRAINT_PARTNERSHIP_MIN_LENGTH 9
+#define DDS_ALPHA_MU_CONSTRAINT_PARTNERSHIP_MAX_LENGTH 10
+#define DDS_ALPHA_MU_CONSTRAINT_PARTNERSHIP_MIN_HCP 11
+#define DDS_ALPHA_MU_CONSTRAINT_PARTNERSHIP_MAX_HCP 12
+
 
 
 /**
@@ -668,6 +704,157 @@ EXTERN_C DLLEXPORT void STDCALL GetDDSInfo(
 EXTERN_C DLLEXPORT void STDCALL ErrorMessage(
   int code,
   char line[80]);
+
+/** @} */
+
+/** @name Alpha-Mu incomplete-information and PBN play-recommendation C APIs */
+/** @{ */
+
+/** @brief Hard world-filtering constraint for the C Alpha-Mu API. */
+struct alphaMuConstraint
+{
+  int kind;
+  int player;
+  int suit;
+  char rank;
+  int count;
+};
+
+/** @brief Soft plausibility weighting hint for the C Alpha-Mu API. */
+struct alphaMuPlausibilityHint
+{
+  struct alphaMuConstraint constraint;
+  int weight;
+  char label[64];
+};
+
+/** @brief C-ABI request descriptor for `AlphaMuSolveDecisionPBN()`. */
+struct alphaMuDecisionRequestPBN
+{
+  struct dealPBN deal;
+  struct playTracePBN play;
+  int declarerSeat;
+  int contractLevel;
+  int prefixCards;
+  int depth;
+  unsigned int maxWorlds;
+  unsigned int samplingSeed;
+  double timeBudgetSeconds;
+  int decisionPolicy;
+  int objective;
+  int contractTargetTricks;
+  int maxWorkers;
+  int samplingPolicy;
+  int noOfBiddingConstraints;
+  struct alphaMuConstraint biddingConstraints[DDS_ALPHA_MU_MAX_CONSTRAINTS];
+  int noOfPlausibilityHints;
+  struct alphaMuPlausibilityHint plausibilityHints[DDS_ALPHA_MU_MAX_HINTS];
+};
+
+/** @brief Per-candidate root-move summary returned by `AlphaMuSolveDecisionPBN()`. */
+struct alphaMuCandidateMove
+{
+  int suit;
+  char rank;
+  double mu;
+  double weightedScore;
+  unsigned int frontVectors;
+  unsigned int validWorlds;
+  unsigned int usefulWorlds;
+  unsigned int searchNodes;
+  unsigned int ddsLeafCalls;
+};
+
+/** @brief C-ABI result record populated by `AlphaMuSolveDecisionPBN()`. */
+struct alphaMuDecisionResult
+{
+  int valid;
+  int playerToMove;
+  int decisionOnDeclarerSide;
+  int depthSearched;
+  int appliedDecisionPolicy;
+  int objective;
+  int contractTargetTricks;
+  unsigned int rawWorldCount;
+  unsigned int survivingWorldCount;
+  int chosenSuit;
+  char chosenRank;
+  double chosenMu;
+  double chosenWeightedScore;
+  int chosenDDSScore;
+  int hasChosenDDSScore;
+  int ddsBestSuit;
+  char ddsBestRank;
+  int ddsBestScore;
+  int hasDDSBestMove;
+  int actualSuit;
+  char actualRank;
+  double actualMu;
+  int actualDDSScore;
+  int hasActualPlayedMove;
+  unsigned int rootFrontVectors;
+  unsigned int searchNodes;
+  unsigned int ddsLeafCalls;
+  unsigned long long ttProbes;
+  unsigned long long ttHits;
+  unsigned long long ttStores;
+  double worldGenerationSeconds;
+  double searchSeconds;
+  double ddsLeafSeconds;
+  double totalSeconds;
+  int noOfCandidates;
+  struct alphaMuCandidateMove candidates[DDS_ALPHA_MU_MAX_MOVES];
+};
+
+/** @brief One card step in an exact PBN play-line recommendation. */
+struct alphaMuPlayStep
+{
+  int player;
+  int suit;
+  char rank;
+  int projectedDeclarerTricks;
+};
+
+/** @brief C-ABI result record populated by `AlphaMuRecommendPlayPBN*()`. */
+struct alphaMuPlayRecommendation
+{
+  int valid;
+  int declarerSeat;
+  int leaderSeat;
+  int contractLevel;
+  int contractTrumpSuit;
+  int targetTricks;
+  int playerToMove;
+  int currentDeclarerTricks;
+  int projectedDeclarerTricks;
+  int makesContract;
+  unsigned int prefixPlayLength;
+  double totalSeconds;
+  int noOfSteps;
+  struct alphaMuPlayStep steps[DDS_ALPHA_MU_MAX_MOVES];
+};
+
+/** @brief Populate an `alphaMuDecisionRequestPBN` with standard defaults. */
+EXTERN_C DLLEXPORT void STDCALL AlphaMuInitDecisionRequestPBN(
+  struct alphaMuDecisionRequestPBN * reqp);
+
+/** @brief Solve an incomplete-information bridge decision point via the C ABI. */
+EXTERN_C DLLEXPORT int STDCALL AlphaMuSolveDecisionPBN(
+  const struct alphaMuDecisionRequestPBN * reqp,
+  struct alphaMuDecisionResult * resp);
+
+/** @brief Recommend an exact optimal play continuation from PBN deal/trace structs. */
+EXTERN_C DLLEXPORT int STDCALL AlphaMuRecommendPlayPBN(
+  struct dealPBN dlPBN,
+  struct playTracePBN playPBN,
+  int declarerSeat,
+  int contractLevel,
+  struct alphaMuPlayRecommendation * resp);
+
+/** @brief Recommend an exact optimal play continuation from the first board in a PBN file. */
+EXTERN_C DLLEXPORT int STDCALL AlphaMuRecommendPlayPBNFile(
+  const char * pbnFilePath,
+  struct alphaMuPlayRecommendation * resp);
 
 /** @} */
 

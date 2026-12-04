@@ -87,6 +87,30 @@ class TransTable
     /** @brief Initialize backend lookup tables for hand-signature encoding. */
     virtual void Init(const int handLookup[][15]) = 0;
 
+    /** @brief Return true when the backend supports multi-deal cached lookup slots. */
+    virtual bool SupportsSlotCache() const { return false; }
+
+    /** @brief Populate lookup slot `slot` and bind it as the active lookup table. */
+    virtual void InitAndBindSlot(
+      const unsigned slot,
+      const int handLookup[][15])
+    {
+      (void) slot;
+      Init(handLookup);
+    }
+
+    /** @brief Bind an already-populated lookup slot in O(1). */
+    virtual void BindSlot(const unsigned slot)
+    {
+      (void) slot;
+    }
+
+    /** @brief Populate and bind the default uncached lookup table. */
+    virtual void InitUncached(const int handLookup[][15])
+    {
+      Init(handLookup);
+    }
+
     /** @brief Set the preferred memory target used by automatic sizing. */
     virtual void SetMemoryDefault(const int megabytes) = 0;
 

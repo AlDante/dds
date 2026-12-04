@@ -284,9 +284,7 @@ int SolveBoardInternal(
 
   bool newDeal = false;
   bool newTrump = false;
-  unsigned diffDeal = 0;
-  unsigned aggDeal = 0;
-  bool similarDeal;
+  bool similarDeal = false;
   int cardCount = 0;
   int ind, forb, noMoves;
 
@@ -295,30 +293,10 @@ int SolveBoardInternal(
     for (int s = 0; s < DDS_SUITS; s++)
     {
       unsigned int c = dl.remainCards[h][s] >> 2;
-
       cardCount += counttable[c];
-      diffDeal += (c ^ (thrp->suit[h][s]));
-      aggDeal += c;
-
-      if (thrp->suit[h][s] != c)
-      {
-        thrp->suit[h][s] = static_cast<unsigned short>(c);
-        newDeal = true;
-      }
+      thrp->suit[h][s] = static_cast<unsigned short>(c);
     }
   }
-
-  if (newDeal)
-  {
-    if (diffDeal == 0)
-      similarDeal = true;
-    else if ((aggDeal / diffDeal) > SIMILARDEALLIMIT)
-      similarDeal = true;
-    else
-      similarDeal = false;
-  }
-  else
-    similarDeal = false;
 
   if (dl.trump != thrp->trump)
     newTrump = true;
@@ -385,6 +363,49 @@ int SolveBoardInternal(
   trick = (iniDepth + 3) >> 2;
   thrp->lookAheadPos.first[iniDepth] = dl.first;
 
+  {
+    const bool isMidTrick = (handRelFirst > 0);
+    const bool hadPrevSuit = thrp->hasPrevSuit;
+    int sameCards = 0;
+    if (! hadPrevSuit || thrp->prevWasMidTrick != isMidTrick)
+    {
+      newDeal = true;
+    }
+    else
+    {
+      for (int h = 0; h < DDS_HANDS; h++)
+      {
+        for (int s = 0; s < DDS_SUITS; s++)
+        {
+          const unsigned short c = thrp->suit[h][s];
+          const unsigned short prev = thrp->prevSuit[h][s];
+          if (c != prev)
+            newDeal = true;
+          sameCards += counttable[c & prev];
+        }
+      }
+    }
+
+    if (newDeal)
+    {
+      SetDeal(thrp);
+      const bool sameWorldDeal =
+        SelectOrBuildDealTables(thrp, handRelFirst, cardCount);
+      for (int h = 0; h < DDS_HANDS; h++)
+        for (int s = 0; s < DDS_SUITS; s++)
+          thrp->prevSuit[h][s] = thrp->suit[h][s];
+      thrp->hasPrevSuit = true;
+      thrp->prevWasMidTrick = isMidTrick;
+      similarDeal = hadPrevSuit &&
+        (sameWorldDeal || (sameCards * 2 >= cardCount));
+    }
+    else if (thrp->analysisFlag)
+    {
+      SetDeal(thrp);
+    }
+    thrp->analysisFlag = false;
+  }
+
   if ((mode != 2) &&
       (((newDeal) && (! similarDeal)) ||
        newTrump ||
@@ -399,17 +420,6 @@ int SolveBoardInternal(
       reason = TT_RESET_NEW_TRUMP;
     thrp->transTable->ResetMemory(reason);
   }
-
-  if (newDeal)
-  {
-    SetDeal(thrp);
-    SetDealTables(thrp);
-  }
-  else if (thrp->analysisFlag)
-  {
-    SetDeal(thrp);
-  }
-  thrp->analysisFlag = false;
 
   if (handToPlay == 0 || handToPlay == 2)
   {

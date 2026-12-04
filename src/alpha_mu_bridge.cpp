@@ -22,16 +22,16 @@ namespace alpha_mu
   using namespace std;
 
 #ifndef NDEBUG
-  /** @brief Enforce the Stage 0 compact-world mask invariant for bridge search. */
+  /** @brief Enforce the compact-world mask invariant for bridge search (<= 256 worlds). */
   static void DebugCheckWorldMaskCapacity(
     const unsigned worldCount,
     const string& context)
   {
     ostringstream oss;
     oss << context
-        << " requires at most 64 worlds because WorldMask is backed by one 64-bit word"
+        << " requires at most 256 worlds because WorldMask is backed by four 64-bit words"
         << " (got " << worldCount << ")";
-    Check(worldCount <= 64U, oss.str());
+    Check(worldCount <= kMaxAlphaMuWorlds, oss.str());
   }
 
   /** @brief Enforce Stage 0 consistency between the active-world mask and the world vector. */
@@ -42,14 +42,8 @@ namespace alpha_mu
     DebugCheckWorldMaskCapacity(static_cast<unsigned>(state.worlds.size()), context);
     Check(state.possibleWorlds.count == state.worlds.size(),
       context + " should keep BridgeState.worlds and possibleWorlds.count in sync");
-    if (state.possibleWorlds.count < 64U)
-    {
-      const unsigned long long mask =
-        (state.possibleWorlds.count == 0U ? 0ULL :
-          ((1ULL << state.possibleWorlds.count) - 1ULL));
-      Check((state.possibleWorlds.bits & ~mask) == 0ULL,
-        context + " should not set active-world bits outside the compacted world vector");
-    }
+    Check(state.possibleWorlds.IsSubsetOf(WorldMask::All(state.possibleWorlds.count)),
+      context + " should not set active-world bits outside the compacted world vector");
   }
 
   /** @brief Enforce Stage 0 partial-trick and seat-order invariants for bridge search. */
@@ -172,7 +166,7 @@ namespace alpha_mu
     {
       Check(context.bridgeSearch.usefulWorlds.count == state.possibleWorlds.count,
         tag + " should keep useful-world masks aligned with the bridge-state world count");
-      Check((context.bridgeSearch.usefulWorlds.bits & ~state.possibleWorlds.bits) == 0ULL,
+      Check(context.bridgeSearch.usefulWorlds.IsSubsetOf(state.possibleWorlds),
         tag + " should keep useful worlds within the currently active bridge-state worlds");
     }
 
@@ -233,7 +227,7 @@ namespace alpha_mu
   {
     if (state.objective == ALPHA_MU_OBJECTIVE_CONTRACT_TARGET)
     {
-      std::uint64_t winBits = 0ULL;
+      WorldMask winMask = WorldMask::None(state.possibleWorlds.count);
       for (unsigned i = 0; i < state.worlds.size(); i++)
       {
         if (state.possibleWorlds.Has(i))
@@ -241,7 +235,7 @@ namespace alpha_mu
           const int maxPossible = state.maxTricksWon +
             RemainingTricksInWorld(state, state.worlds[i]);
           if (maxPossible >= state.contractTargetTricks)
-            winBits |= (1ULL << i);
+            winMask.SetBit(i);
         }
       }
       if (context.bridgeSearch.hasOptimisticValues)
@@ -251,12 +245,12 @@ namespace alpha_mu
           if (context.bridgeSearch.optimisticValues.valid.Has(i) &&
               context.bridgeSearch.optimisticValues.values[i] > 0)
           {
-            winBits |= (1ULL << i);
+            winMask.SetBit(i);
           }
         }
       }
       return OutcomeVector::MakeBinary(
-        state.possibleWorlds.count, state.possibleWorlds.bits, winBits);
+        state.possibleWorlds.count, state.possibleWorlds, winMask);
     }
 
     OutcomeVector optimistic(state.possibleWorlds.count);
@@ -349,7 +343,9 @@ namespace alpha_mu
     if (state.objective == ALPHA_MU_OBJECTIVE_CONTRACT_TARGET)
     {
       front.Insert(OutcomeVector::MakeBinary(
-        state.possibleWorlds.count, state.possibleWorlds.bits, 0ULL));
+        state.possibleWorlds.count,
+        state.possibleWorlds,
+        WorldMask::None(state.possibleWorlds.count)));
       return front;
     }
     OutcomeVector vec(state.possibleWorlds.count);
@@ -647,12 +643,12 @@ namespace alpha_mu
       // Pin worlds deterministically to worker slots (worldIndex % workers)
       // up to ceil(taskCount / workers) per slot so consecutive leaves of the
       // same world reuse the same DDS ThreadData / TransTableL without skew.
-      size_t bucketTasks[64][64];
+      size_t bucketTasks[64][kMaxAlphaMuWorlds];
       size_t bucketSizes[64];
-      size_t overflowTasks[64];
+      size_t overflowTasks[kMaxAlphaMuWorlds];
       size_t overflowCount = 0U;
       const bool useAffinityBuckets =
-        (preferredWorlds != nullptr && workers <= 64U && taskCount <= 64U);
+        (preferredWorlds != nullptr && workers <= 64U && taskCount <= kMaxAlphaMuWorlds);
       if (useAffinityBuckets)
       {
         memset(bucketSizes, 0, sizeof(size_t) * workers);
@@ -680,14 +676,14 @@ namespace alpha_mu
       const int * const thrIdsPtr = explicitThreadIds;
       int * const scoresPtr = uniqueBestScores.data();
       int * const retsPtr = uniqueRets.data();
-      const size_t (* const bucketTasksPtr)[64] = bucketTasks;
+      const size_t (* const bucketTasksPtr)[kMaxAlphaMuWorlds] = bucketTasks;
       const size_t * const bucketSizesPtr = bucketSizes;
 
       dispatch_apply(workers,
-        dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+        dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0),
         ^(size_t w)
       {
-        (void) pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+        (void) pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
         const int thrId =
           (thrIdsPtr != nullptr ? thrIdsPtr[w] : (baseThreadId + static_cast<int>(w)));
         if (useAffinityBuckets)
@@ -761,14 +757,18 @@ namespace alpha_mu
       if (uniqueDeals.empty())
         return;
 
+      const bool worthParallelDispatch =
+        ((maxMissTricks >= 7 && uniqueDeals.size() >= 4U) ||
+         (maxMissTricks >= 5 && uniqueDeals.size() >= 12U) ||
+         (maxMissTricks >= 3 && uniqueDeals.size() >= 24U));
+
       if (context.workerPool != nullptr)
       {
         int slotThreadIds[64];
         slotThreadIds[0] = max(0, context.ddsThreadId);
         unsigned claimedCount = 1U;
         std::uint64_t extraMask = 0ULL;
-        if (maxMissTricks >= 3 &&
-            uniqueDeals.size() > 1U &&
+        if (worthParallelDispatch &&
             context.workerPool->HasFreeSlotsRelaxed())
         {
           const unsigned maxExtra = static_cast<unsigned>(
@@ -800,7 +800,7 @@ namespace alpha_mu
       }
 
       const unsigned effectiveWorkers =
-        (context.leafWorkers > 1 && maxMissTricks >= 3 ?
+        (context.leafWorkers > 1 && worthParallelDispatch ?
           static_cast<unsigned>(context.leafWorkers) : 1U);
       RunLeafSolveBatch(
         uniqueDeals,
@@ -994,25 +994,10 @@ namespace alpha_mu
       '8', '9', 'T', 'J', 'Q', 'K', 'A', '0'
     };
 
-    struct FastBridgeState
+    inline int FastRankValue(const char rank) noexcept
     {
-      std::uint16_t holdings[64][4][4];
-      std::uint64_t worldCardHash[64];
-      std::uint8_t worldCardCount[64];
-      std::uint64_t zobristHash;
-      WorldMask possibleWorlds;
-      int playerToMove;
-      int maxSide;
-      int maxTricksWon;
-      int trumpSuit;
-      int trickLeader;
-      int leadSuit;
-      BridgeMove currentTrick[4];
-      int currentTrickPlayers[4];
-      std::uint8_t trickSize;
-      AlphaMuObjective objective;
-      int contractTargetTricks;
-    };
+      return RankCharToIndex(rank) + 2;
+    }
 
     struct FastSearchTables
     {
@@ -1043,7 +1028,7 @@ namespace alpha_mu
           killers[ply][1] = killers[ply][0];
           killers[ply][0] = move;
         }
-        const int rv = RankValue(move.rank);
+        const int rv = FastRankValue(move.rank);
         if (rv >= 2 && rv <= 14)
         {
           const int bonus = max(1, tricksRemaining) * max(1, tricksRemaining);
@@ -1057,7 +1042,7 @@ namespace alpha_mu
       const BridgeMove (&trick)[4],
       const int (&players)[4],
       const int leadSuit,
-      const int trumpSuit)
+      const int trumpSuit) noexcept
     {
       unsigned best = 0U;
       for (unsigned i = 1U; i < 4U; i++)
@@ -1079,7 +1064,7 @@ namespace alpha_mu
           continue;
         }
         if (trick[i].suit == trick[best].suit &&
-            RankValue(trick[i].rank) > RankValue(trick[best].rank))
+            FastRankValue(trick[i].rank) > FastRankValue(trick[best].rank))
         {
           best = i;
         }
@@ -1087,8 +1072,42 @@ namespace alpha_mu
       return players[best];
     }
 
+    /**
+     * @brief Compile-time world-capacity specialization (`64` vs `256` worlds)
+     *        of the bitboard search state and hot alpha-mu inner loops.
+     *
+     * Dispatching once at the decision-point / root entry keeps the `<= 64`-world
+     * stack frame at ~2.5 KB (instead of ~10.5 KB for 256 worlds) and preserves
+     * Phase 5's exact instruction density and L1D cache footprint.
+     */
+    template <unsigned MaxWorlds>
+    struct FastBridgeEngine
+    {
+      static_assert(MaxWorlds == 64U || MaxWorlds == kMaxAlphaMuWorlds,
+        "FastBridgeEngine supports 64-world fast path and 256-world wide path");
+
+      struct FastBridgeState
+      {
+        std::uint16_t holdings[MaxWorlds][4][4];
+        std::uint64_t worldCardHash[MaxWorlds];
+        std::uint8_t worldCardCount[MaxWorlds];
+        std::uint64_t zobristHash;
+        WorldMask possibleWorlds;
+        int playerToMove;
+        int maxSide;
+        int maxTricksWon;
+        int trumpSuit;
+        int trickLeader;
+        int leadSuit;
+        BridgeMove currentTrick[4];
+        int currentTrickPlayers[4];
+        std::uint8_t trickSize;
+        AlphaMuObjective objective;
+        int contractTargetTricks;
+      };
+
 #ifndef NDEBUG
-    std::uint64_t RecomputeFastZobristHash(const FastBridgeState& fast)
+      static std::uint64_t RecomputeFastZobristHash(const FastBridgeState& fast)
     {
       std::uint64_t h = gZobrist.playerToMove[fast.playerToMove & 3];
       if (fast.maxTricksWon >= 0 &&
@@ -1112,11 +1131,8 @@ namespace alpha_mu
         if (ri >= 0)
           h ^= gZobrist.currentTrickCard[t][fast.currentTrick[t].suit][ri];
       }
-      std::uint64_t m = fast.possibleWorlds.bits;
-      while (m != 0ULL)
+      fast.possibleWorlds.ForEachWorld([&](const unsigned w)
       {
-        const unsigned w = static_cast<unsigned>(__builtin_ctzll(m));
-        m &= (m - 1ULL);
         h ^= gZobrist.worldMaskBit[w];
         for (unsigned seat = 0U; seat < 4U; seat++)
         {
@@ -1131,12 +1147,12 @@ namespace alpha_mu
             }
           }
         }
-      }
+      });
       return h;
     }
 #endif
 
-    FastBridgeState MakeFastBridgeState(const BridgeState& state)
+    static FastBridgeState MakeFastBridgeState(const BridgeState& state)
     {
       InitZobrist();
       FastBridgeState fast;
@@ -1178,11 +1194,8 @@ namespace alpha_mu
           h ^= gZobrist.currentTrickCard[t][state.currentTrick[t].suit][ri];
       }
 
-      std::uint64_t m = state.possibleWorlds.bits;
-      while (m != 0ULL)
+      state.possibleWorlds.ForEachWorld([&](const unsigned w)
       {
-        const unsigned w = static_cast<unsigned>(__builtin_ctzll(m));
-        m &= (m - 1ULL);
         h ^= gZobrist.worldMaskBit[w];
         std::uint64_t wHash = 0ULL;
         unsigned count = 0U;
@@ -1206,12 +1219,12 @@ namespace alpha_mu
         fast.worldCardCount[w] = static_cast<std::uint8_t>(count);
         fast.worldCardHash[w] = wHash;
         h ^= wHash;
-      }
+      });
       fast.zobristHash = h;
       return fast;
     }
 
-    inline int FastRemainingTricksInWorld(
+    static inline int FastRemainingTricksInWorld(
       const FastBridgeState& fast,
       const unsigned w)
     {
@@ -1220,7 +1233,7 @@ namespace alpha_mu
          static_cast<unsigned>(fast.trickSize)) / 4U);
     }
 
-    inline deal MakeFastDDSDeal(
+    static inline deal MakeFastDDSDeal(
       const FastBridgeState& fast,
       const unsigned w)
     {
@@ -1231,7 +1244,7 @@ namespace alpha_mu
       for (unsigned i = 0U; i < fast.trickSize && i < 3U; i++)
       {
         dl.currentTrickSuit[i] = fast.currentTrick[i].suit;
-        dl.currentTrickRank[i] = RankValue(fast.currentTrick[i].rank);
+        dl.currentTrickRank[i] = FastRankValue(fast.currentTrick[i].rank);
       }
       for (int seat = 0; seat < DDS_HANDS; seat++)
       {
@@ -1241,27 +1254,29 @@ namespace alpha_mu
       return dl;
     }
 
-    unsigned GenerateFastBridgeMoves(
+    static unsigned GenerateFastBridgeMoves(
       const FastBridgeState& fast,
       const bool collapseEquivalent,
       BridgeMove (&moves)[52],
-      std::uint64_t (&moveWorldBits)[52])
+      WorldMask (&moveWorlds)[52])
     {
+      const unsigned worldCount = fast.possibleWorlds.count;
       std::uint16_t unionMask[4] = { 0U, 0U, 0U, 0U };
-      std::uint64_t legalSuitWorlds[4] = { 0ULL, 0ULL, 0ULL, 0ULL };
+      WorldMask legalSuitWorlds[4] = {
+        WorldMask::None(worldCount),
+        WorldMask::None(worldCount),
+        WorldMask::None(worldCount),
+        WorldMask::None(worldCount)
+      };
       const int player = fast.playerToMove;
       const int lead = fast.leadSuit;
-      std::uint64_t m = fast.possibleWorlds.bits;
-      while (m != 0ULL)
+      fast.possibleWorlds.ForEachWorld([&](const unsigned w)
       {
-        const unsigned w = static_cast<unsigned>(__builtin_ctzll(m));
-        m &= (m - 1ULL);
-        const std::uint64_t wBit = (1ULL << w);
         if (lead >= 0 && fast.holdings[w][player][lead] != 0U)
         {
           unionMask[lead] = static_cast<std::uint16_t>(
             unionMask[lead] | fast.holdings[w][player][lead]);
-          legalSuitWorlds[lead] |= wBit;
+          legalSuitWorlds[lead].SetBit(w);
         }
         else
         {
@@ -1273,12 +1288,12 @@ namespace alpha_mu
             unionMask[2] | fast.holdings[w][player][2]);
           unionMask[3] = static_cast<std::uint16_t>(
             unionMask[3] | fast.holdings[w][player][3]);
-          legalSuitWorlds[0] |= wBit;
-          legalSuitWorlds[1] |= wBit;
-          legalSuitWorlds[2] |= wBit;
-          legalSuitWorlds[3] |= wBit;
+          legalSuitWorlds[0].SetBit(w);
+          legalSuitWorlds[1].SetBit(w);
+          legalSuitWorlds[2].SetBit(w);
+          legalSuitWorlds[3].SetBit(w);
         }
-      }
+      });
 
       unsigned count = 0U;
       unsigned collapsedTotal = 0U;
@@ -1292,7 +1307,7 @@ namespace alpha_mu
         if (sm == 0U)
           continue;
 
-        const std::uint64_t suitWorlds = legalSuitWorlds[suit];
+        const WorldMask& suitWorlds = legalSuitWorlds[suit];
         if (! collapseEquivalent || (sm & (sm - 1U)) == 0U)
         {
           while (sm != 0U)
@@ -1300,16 +1315,13 @@ namespace alpha_mu
             const unsigned rv = static_cast<unsigned>(__builtin_ctz(sm));
             sm &= (sm - 1U);
             const std::uint16_t rBit = static_cast<std::uint16_t>(1U << rv);
-            std::uint64_t cw = 0ULL;
-            std::uint64_t sw = suitWorlds;
-            while (sw != 0ULL)
+            WorldMask cw = WorldMask::None(worldCount);
+            suitWorlds.ForEachWorld([&](const unsigned w)
             {
-              const unsigned w = static_cast<unsigned>(__builtin_ctzll(sw));
-              sw &= (sw - 1ULL);
               if ((fast.holdings[w][player][suit] & rBit) != 0U)
-                cw |= (1ULL << w);
-            }
-            moveWorldBits[count] = cw;
+                cw.SetBit(w);
+            });
+            moveWorlds[count] = cw;
             moves[count] = BridgeMove(suit, kRankFromDDSBit[rv]);
             count++;
           }
@@ -1328,20 +1340,17 @@ namespace alpha_mu
           }
         }
 
-        std::uint16_t otherHold[64];
-        std::uint64_t swInit = suitWorlds;
-        while (swInit != 0ULL)
+        std::uint16_t otherHold[MaxWorlds];
+        suitWorlds.ForEachWorld([&](const unsigned w)
         {
-          const unsigned w = static_cast<unsigned>(__builtin_ctzll(swInit));
-          swInit &= (swInit - 1ULL);
           otherHold[w] = static_cast<std::uint16_t>(
             fast.holdings[w][p1][suit] |
             fast.holdings[w][p2][suit] |
             fast.holdings[w][p3][suit]);
-        }
+        });
 
         unsigned keptRanks[13];
-        std::uint64_t keptWorlds[13];
+        WorldMask keptWorlds[13];
         std::uint16_t keptOther[13];
         int keptCount = 0;
 
@@ -1351,19 +1360,16 @@ namespace alpha_mu
           sm &= ~(1U << rv);
           const std::uint16_t rBit = static_cast<std::uint16_t>(1U << rv);
 
-          std::uint64_t candWorlds = 0ULL;
+          WorldMask candWorlds = WorldMask::None(worldCount);
           std::uint16_t candOther = trickSuitMask;
-          std::uint64_t sw = suitWorlds;
-          while (sw != 0ULL)
+          suitWorlds.ForEachWorld([&](const unsigned w)
           {
-            const unsigned w = static_cast<unsigned>(__builtin_ctzll(sw));
-            sw &= (sw - 1ULL);
             if ((fast.holdings[w][player][suit] & rBit) != 0U)
             {
-              candWorlds |= (1ULL << w);
+              candWorlds.SetBit(w);
               candOther = static_cast<std::uint16_t>(candOther | otherHold[w]);
             }
-          }
+          });
 
           bool isEquivalent = false;
           for (int k = 0; k < keptCount; k++)
@@ -1395,7 +1401,7 @@ namespace alpha_mu
 
         for (int k = keptCount - 1; k >= 0; k--)
         {
-          moveWorldBits[count] = keptWorlds[k];
+          moveWorlds[count] = keptWorlds[k];
           moves[count] = BridgeMove(suit, kRankFromDDSBit[keptRanks[k]]);
           count++;
         }
@@ -1406,7 +1412,7 @@ namespace alpha_mu
       return count;
     }
 
-    void OrderFastBridgeMoves(
+    static void OrderFastBridgeMoves(
       const FastBridgeState& fast,
       const WorldMask& usefulWorlds,
       const unsigned ply,
@@ -1415,7 +1421,7 @@ namespace alpha_mu
       const SearchExecutionContext& context,
       const unsigned moveCount,
       BridgeMove (&moves)[52],
-      std::uint64_t (&moveWorldBits)[52])
+      WorldMask (&moveWorlds)[52])
     {
       if (moveCount <= 1U || ! context.bridgeSearch.enableMoveOrdering)
         return;
@@ -1448,14 +1454,14 @@ namespace alpha_mu
             continue;
           }
           if (fast.currentTrick[t].suit == fast.currentTrick[bestIdx].suit &&
-              RankValue(fast.currentTrick[t].rank) >
-                RankValue(fast.currentTrick[bestIdx].rank))
+              FastRankValue(fast.currentTrick[t].rank) >
+                FastRankValue(fast.currentTrick[bestIdx].rank))
           {
             bestIdx = t;
           }
         }
         trickBestSuit = fast.currentTrick[bestIdx].suit;
-        trickBestRank = RankValue(fast.currentTrick[bestIdx].rank);
+        trickBestRank = FastRankValue(fast.currentTrick[bestIdx].rank);
         partnerWinningTrick =
           (SeatSide(fast.currentTrickPlayers[bestIdx]) ==
            SeatSide(fast.playerToMove));
@@ -1466,14 +1472,14 @@ namespace alpha_mu
       for (unsigned i = 0U; i < moveCount; i++)
       {
         const BridgeMove& mv = moves[i];
-        const int rv = RankValue(mv.rank);
+        const int rv = FastRankValue(mv.rank);
         int s = 0;
 
         if (ttBestMove != nullptr && mv == *ttBestMove)
           s += 1000000;
 
-        const unsigned usefulCov = static_cast<unsigned>(
-          __builtin_popcountll(moveWorldBits[i] & usefulWorlds.bits));
+        const unsigned usefulCov =
+          moveWorlds[i].IntersectionPopCount(usefulWorlds);
         s += static_cast<int>(usefulCov) * 4096;
 
         if (ply < FastSearchTables::kMaxPly)
@@ -1530,22 +1536,22 @@ namespace alpha_mu
       {
         const int keyScore = scores[i];
         const BridgeMove keyMove = moves[i];
-        const std::uint64_t keyWorlds = moveWorldBits[i];
+        const WorldMask keyWorlds = moveWorlds[i];
         unsigned j = i;
         while (j > 0U && scores[j - 1U] < keyScore)
         {
           scores[j] = scores[j - 1U];
           moves[j] = moves[j - 1U];
-          moveWorldBits[j] = moveWorldBits[j - 1U];
+          moveWorlds[j] = moveWorlds[j - 1U];
           j--;
         }
         scores[j] = keyScore;
         moves[j] = keyMove;
-        moveWorldBits[j] = keyWorlds;
+        moveWorlds[j] = keyWorlds;
       }
     }
 
-    bool PlayFastBridgeMove(
+    static bool PlayFastBridgeMove(
       const FastBridgeState& src,
       const BridgeMove& move,
       FastBridgeState& dst)
@@ -1575,11 +1581,8 @@ namespace alpha_mu
       const int rankIdx = rv - 2;
       const int srcLead = src.leadSuit;
 
-      std::uint64_t m = src.possibleWorlds.bits;
-      while (m != 0ULL)
+      src.possibleWorlds.ForEachWorld([&](const unsigned w)
       {
-        const unsigned w = static_cast<unsigned>(__builtin_ctzll(m));
-        m &= (m - 1ULL);
         const std::uint16_t suitHold = src.holdings[w][player][moveSuit];
         const bool canPlay = ((suitHold & rankBit) != 0U) &&
           (srcLead < 0 || srcLead == moveSuit ||
@@ -1588,10 +1591,10 @@ namespace alpha_mu
         {
           h ^= gZobrist.worldMaskBit[w];
           h ^= src.worldCardHash[w];
-          continue;
+          return;
         }
 
-        dst.possibleWorlds.bits |= (1ULL << w);
+        dst.possibleWorlds.SetBit(w);
         memcpy(dst.holdings[w], src.holdings[w], sizeof(dst.holdings[w]));
         dst.holdings[w][player][moveSuit] = static_cast<std::uint16_t>(
           suitHold & ~rankBit);
@@ -1600,7 +1603,7 @@ namespace alpha_mu
         const std::uint64_t cardZ = gZobrist.card[w][player][moveSuit][rankIdx];
         dst.worldCardHash[w] = src.worldCardHash[w] ^ cardZ;
         h ^= cardZ;
-      }
+      });
 
       for (unsigned t = 0U; t < src.trickSize; t++)
       {
@@ -1650,45 +1653,200 @@ namespace alpha_mu
       return (src.trickSize == 3U && completedTrick);
     }
 
-    ParetoFront MakeFastBridgeBinaryConstantFront(
+    struct FastBridgeMoveUndo
+    {
+      WorldMask prevPossibleWorlds;
+      std::uint64_t prevZobristHash;
+      WorldMask legalWorlds;
+      int player;
+      int moveSuit;
+      int rankIdx;
+      std::uint16_t rankBit;
+      int prevPlayerToMove;
+      int prevMaxTricksWon;
+      int prevTrickLeader;
+      int prevLeadSuit;
+      std::uint8_t prevTrickSize;
+      BridgeMove prevTrickSlotMove;
+      int prevTrickSlotPlayer;
+    };
+
+    static bool MakeFastBridgeMoveInPlace(
+      FastBridgeState& fast,
+      const BridgeMove& move,
+      const WorldMask& legalWorlds,
+      FastBridgeMoveUndo& undo)
+    {
+      const unsigned srcTrickSize = static_cast<unsigned>(fast.trickSize);
+      const int player = fast.playerToMove;
+      const int moveSuit = move.suit;
+      const int rv = FastRankValue(move.rank);
+      const std::uint16_t rankBit = static_cast<std::uint16_t>(
+        1U << static_cast<unsigned>(rv));
+      const int rankIdx = rv - 2;
+
+      undo.prevPossibleWorlds = fast.possibleWorlds;
+      undo.prevZobristHash = fast.zobristHash;
+      undo.legalWorlds = legalWorlds;
+      undo.player = player;
+      undo.moveSuit = moveSuit;
+      undo.rankIdx = rankIdx;
+      undo.rankBit = rankBit;
+      undo.prevPlayerToMove = fast.playerToMove;
+      undo.prevMaxTricksWon = fast.maxTricksWon;
+      undo.prevTrickLeader = fast.trickLeader;
+      undo.prevLeadSuit = fast.leadSuit;
+      undo.prevTrickSize = fast.trickSize;
+      undo.prevTrickSlotMove = fast.currentTrick[srcTrickSize];
+      undo.prevTrickSlotPlayer = fast.currentTrickPlayers[srcTrickSize];
+
+      std::uint64_t h = fast.zobristHash;
+      h ^= gZobrist.playerToMove[player & 3];
+      if (fast.maxTricksWon >= 0 &&
+          fast.maxTricksWon < static_cast<int>(ZobristTable::MAX_TRICKS))
+      {
+        h ^= gZobrist.maxTricksWon[fast.maxTricksWon];
+      }
+
+      const WorldMask dropped = fast.possibleWorlds.Without(legalWorlds);
+      dropped.ForEachWorld([&](const unsigned w)
+      {
+        h ^= gZobrist.worldMaskBit[w];
+        h ^= fast.worldCardHash[w];
+      });
+
+      fast.possibleWorlds = legalWorlds;
+      legalWorlds.ForEachWorld([&](const unsigned w)
+      {
+        fast.holdings[w][player][moveSuit] = static_cast<std::uint16_t>(
+          fast.holdings[w][player][moveSuit] & ~rankBit);
+        fast.worldCardCount[w] = static_cast<std::uint8_t>(
+          fast.worldCardCount[w] - 1U);
+        const std::uint64_t cardZ = gZobrist.card[w][player][moveSuit][rankIdx];
+        fast.worldCardHash[w] ^= cardZ;
+        h ^= cardZ;
+      });
+
+      if (srcTrickSize == 0U)
+        fast.trickLeader = player;
+      if (fast.leadSuit < 0)
+        fast.leadSuit = moveSuit;
+
+      fast.currentTrick[srcTrickSize] = move;
+      fast.currentTrickPlayers[srcTrickSize] = player;
+      const unsigned newTrickSize = srcTrickSize + 1U;
+      const bool completedTrick = (newTrickSize == 4U);
+
+      if (completedTrick)
+      {
+        for (unsigned t = 0U; t < 3U; t++)
+        {
+          const int tri = RankCharToIndex(fast.currentTrick[t].rank);
+          if (tri >= 0)
+            h ^= gZobrist.currentTrickCard[t][fast.currentTrick[t].suit][tri];
+        }
+        const int winner = FastTrickWinner(fast.currentTrick,
+          fast.currentTrickPlayers, fast.leadSuit, fast.trumpSuit);
+        if (SeatSide(winner) == fast.maxSide)
+          fast.maxTricksWon++;
+        fast.trickSize = 0U;
+        fast.leadSuit = -1;
+        fast.playerToMove = winner;
+        fast.trickLeader = winner;
+      }
+      else
+      {
+        fast.trickSize = static_cast<std::uint8_t>(newTrickSize);
+        fast.playerToMove = (player + 1) & 3;
+        h ^= gZobrist.currentTrickCard[srcTrickSize][moveSuit][rankIdx];
+      }
+
+      h ^= gZobrist.playerToMove[fast.playerToMove & 3];
+      if (fast.maxTricksWon >= 0 &&
+          fast.maxTricksWon < static_cast<int>(ZobristTable::MAX_TRICKS))
+      {
+        h ^= gZobrist.maxTricksWon[fast.maxTricksWon];
+      }
+      fast.zobristHash = h;
+#ifndef NDEBUG
+      Check(fast.zobristHash == RecomputeFastZobristHash(fast),
+        "MakeFastBridgeMoveInPlace incremental Zobrist hash must match full recomputed Zobrist hash");
+#endif
+      return (srcTrickSize == 3U && completedTrick);
+    }
+
+    static void UnmakeFastBridgeMoveInPlace(
+      FastBridgeState& fast,
+      const FastBridgeMoveUndo& undo)
+    {
+      const int player = undo.player;
+      const int moveSuit = undo.moveSuit;
+      const int rankIdx = undo.rankIdx;
+      const std::uint16_t rankBit = undo.rankBit;
+
+      undo.legalWorlds.ForEachWorld([&](const unsigned w)
+      {
+        fast.holdings[w][player][moveSuit] = static_cast<std::uint16_t>(
+          fast.holdings[w][player][moveSuit] | rankBit);
+        fast.worldCardCount[w] = static_cast<std::uint8_t>(
+          fast.worldCardCount[w] + 1U);
+        fast.worldCardHash[w] ^= gZobrist.card[w][player][moveSuit][rankIdx];
+      });
+
+      fast.possibleWorlds = undo.prevPossibleWorlds;
+      fast.zobristHash = undo.prevZobristHash;
+      fast.playerToMove = undo.prevPlayerToMove;
+      fast.maxTricksWon = undo.prevMaxTricksWon;
+      fast.trickLeader = undo.prevTrickLeader;
+      fast.leadSuit = undo.prevLeadSuit;
+      fast.trickSize = undo.prevTrickSize;
+      fast.currentTrick[undo.prevTrickSize] = undo.prevTrickSlotMove;
+      fast.currentTrickPlayers[undo.prevTrickSize] = undo.prevTrickSlotPlayer;
+#ifndef NDEBUG
+      Check(fast.zobristHash == RecomputeFastZobristHash(fast),
+        "UnmakeFastBridgeMoveInPlace must restore exact Zobrist hash");
+#endif
+    }
+
+    static ParetoFront MakeFastBridgeBinaryConstantFront(
       const FastBridgeState& fast,
       const bool allWin)
     {
       ParetoFront front(fast.possibleWorlds.count);
       front.Insert(OutcomeVector::MakeBinary(
         fast.possibleWorlds.count,
-        fast.possibleWorlds.bits,
-        (allWin ? fast.possibleWorlds.bits : 0ULL)));
+        fast.possibleWorlds,
+        (allWin ? fast.possibleWorlds : WorldMask::None(fast.possibleWorlds.count))));
       return front;
     }
 
-    bool SameFastMaxSideHoldings(const FastBridgeState& fast)
+    static bool SameFastMaxSideHoldings(const FastBridgeState& fast)
     {
-      std::uint64_t m = fast.possibleWorlds.bits;
-      if ((m & (m - 1ULL)) == 0ULL)
+      if (fast.possibleWorlds.PopCount() <= 1U)
         return true;
 
-      const unsigned w0 = static_cast<unsigned>(__builtin_ctzll(m));
-      m &= (m - 1ULL);
+      const unsigned w0 = fast.possibleWorlds.FirstSetWorld();
       const int s0 = fast.maxSide & 3;
       const int s1 = (fast.maxSide + 2) & 3;
-      while (m != 0ULL)
+      bool allSame = true;
+      fast.possibleWorlds.ForEachWorld([&](const unsigned w)
       {
-        const unsigned w = static_cast<unsigned>(__builtin_ctzll(m));
-        m &= (m - 1ULL);
+        if (! allSame || w == w0)
+          return;
         for (int suit = 0; suit < 4; suit++)
         {
           if (fast.holdings[w][s0][suit] != fast.holdings[w0][s0][suit] ||
               fast.holdings[w][s1][suit] != fast.holdings[w0][s1][suit])
           {
-            return false;
+            allSame = false;
+            return;
           }
         }
-      }
-      return true;
+      });
+      return allSame;
     }
 
-    bool TryFastBridgeEarlyContractCut(
+    static bool TryFastBridgeEarlyContractCut(
       const FastBridgeState& fast,
       const WorldMask& usefulWorlds,
       ParetoFront& outFront)
@@ -1701,17 +1859,14 @@ namespace alpha_mu
 
       int minRemaining = 100;
       int maxRemaining = 0;
-      std::uint64_t m = fast.possibleWorlds.bits;
-      while (m != 0ULL)
+      fast.possibleWorlds.ForEachWorld([&](const unsigned w)
       {
-        const unsigned w = static_cast<unsigned>(__builtin_ctzll(m));
-        m &= (m - 1ULL);
         const int rem = FastRemainingTricksInWorld(fast, w);
         if (rem < minRemaining)
           minRemaining = rem;
         if (rem > maxRemaining)
           maxRemaining = rem;
-      }
+      });
 
       if (minRemaining != maxRemaining)
         return false;
@@ -1740,7 +1895,7 @@ namespace alpha_mu
       return false;
     }
 
-    ParetoFront MakeFastBridgeTerminalFront(const FastBridgeState& fast)
+    static ParetoFront MakeFastBridgeTerminalFront(const FastBridgeState& fast)
     {
       NoteTerminalFront();
       if (fast.objective == ALPHA_MU_OBJECTIVE_CONTRACT_TARGET)
@@ -1752,18 +1907,15 @@ namespace alpha_mu
       ParetoFront front(fast.possibleWorlds.count);
       OutcomeVector vec(fast.possibleWorlds.count);
       vec.valid = fast.possibleWorlds;
-      std::uint64_t m = fast.possibleWorlds.bits;
-      while (m != 0ULL)
+      fast.possibleWorlds.ForEachWorld([&](const unsigned w)
       {
-        const unsigned w = static_cast<unsigned>(__builtin_ctzll(m));
-        m &= (m - 1ULL);
         vec.values[w] = fast.maxTricksWon;
-      }
+      });
       front.Insert(vec);
       return front;
     }
 
-    int EvaluateFastBridgeContractWorld(
+    static int EvaluateFastBridgeContractWorld(
       const FastBridgeState& fast,
       const unsigned worldIndex,
       const SearchExecutionContext& context)
@@ -1825,7 +1977,7 @@ namespace alpha_mu
       return (maximizingToMove ? ddsAchieved : (1 - ddsAchieved));
     }
 
-    int ExactFastBridgeDDSScoreForWorld(
+    static int ExactFastBridgeDDSScoreForWorld(
       const FastBridgeState& fast,
       const unsigned worldIndex,
       const SearchExecutionContext& context)
@@ -1884,9 +2036,9 @@ namespace alpha_mu
       return fast.maxTricksWon + maxAdditional;
     }
 
-    ParetoFront MakeFastBridgeContractLeafFront(
+    static ParetoFront MakeFastBridgeContractLeafFront(
       const FastBridgeState& fast,
-      const unsigned (&active)[64],
+      const unsigned (&active)[MaxWorlds],
       const unsigned activeCount,
       const SearchExecutionContext& context)
     {
@@ -1897,16 +2049,16 @@ namespace alpha_mu
       const bool maximizingToMove =
         (SeatSide(fast.playerToMove) == fast.maxSide);
 
-      int ddsAchieved[64];
-      int worldToUniqueMiss[64];
-      unsigned uniquePreferredWorlds[64];
-      int uniqueTargets[64];
+      int ddsAchieved[MaxWorlds];
+      int worldToUniqueMiss[MaxWorlds];
+      unsigned uniquePreferredWorlds[MaxWorlds];
+      int uniqueTargets[MaxWorlds];
       vector<deal> uniqueDeals;
       vector<DDSDealCacheKey> uniqueKeys;
       vector<std::uint64_t> uniqueHashes;
       int maxMissTricks = 0;
       unsigned evaluatedWorldCalls = 0U;
-      std::uint64_t winBits = 0ULL;
+      WorldMask winMask = WorldMask::None(fast.possibleWorlds.count);
 
       for (unsigned i = 0U; i < activeCount; i++)
       {
@@ -2012,28 +2164,25 @@ namespace alpha_mu
         const int worldWin =
           (maximizingToMove ? ddsAchieved[i] : (1 - ddsAchieved[i]));
         if (worldWin > 0)
-          winBits |= (1ULL << active[i]);
+          winMask.SetBit(active[i]);
       }
 
       ParetoFront front(fast.possibleWorlds.count);
       front.Insert(OutcomeVector::MakeBinary(
-        fast.possibleWorlds.count, fast.possibleWorlds.bits, winBits));
+        fast.possibleWorlds.count, fast.possibleWorlds, winMask));
       return front;
     }
 
-    ParetoFront MakeFastBridgeDDSLeafFront(
+    static ParetoFront MakeFastBridgeDDSLeafFront(
       const FastBridgeState& fast,
       const SearchExecutionContext& context)
     {
-      unsigned active[64];
+      unsigned active[MaxWorlds];
       unsigned activeCount = 0U;
-      std::uint64_t m = fast.possibleWorlds.bits;
-      while (m != 0ULL)
+      fast.possibleWorlds.ForEachWorld([&](const unsigned w)
       {
-        const unsigned w = static_cast<unsigned>(__builtin_ctzll(m));
-        m &= (m - 1ULL);
         active[activeCount++] = w;
-      }
+      });
 
       if (activeCount == 0U)
       {
@@ -2043,8 +2192,8 @@ namespace alpha_mu
           ParetoFront emptyFront(fast.possibleWorlds.count);
           emptyFront.Insert(OutcomeVector::MakeBinary(
             fast.possibleWorlds.count,
-            WorldMask::All(fast.possibleWorlds.count).bits,
-            0ULL));
+            WorldMask::All(fast.possibleWorlds.count),
+            WorldMask::None(fast.possibleWorlds.count)));
           return emptyFront;
         }
         return MakeZeroFront(fast.possibleWorlds.count);
@@ -2081,10 +2230,10 @@ namespace alpha_mu
       const bool maximizingToMove =
         (SeatSide(fast.playerToMove) == fast.maxSide);
 
-      int bestScores[64];
-      int worldTricks[64];
-      int worldToUniqueMiss[64];
-      unsigned uniquePreferredWorlds[64];
+      int bestScores[MaxWorlds];
+      int worldTricks[MaxWorlds];
+      int worldToUniqueMiss[MaxWorlds];
+      unsigned uniquePreferredWorlds[MaxWorlds];
       vector<deal> uniqueDeals;
       vector<DDSDealCacheKey> uniqueKeys;
       vector<std::uint64_t> uniqueHashes;
@@ -2190,66 +2339,54 @@ namespace alpha_mu
       return front;
     }
 
-    OutcomeVector MakeFastBridgeOptimisticValues(
+    static OutcomeVector MakeFastBridgeOptimisticValues(
       const FastBridgeState& fast,
       const SearchExecutionContext& context)
     {
       if (fast.objective == ALPHA_MU_OBJECTIVE_CONTRACT_TARGET)
       {
-        std::uint64_t winBits = 0ULL;
-        std::uint64_t m = fast.possibleWorlds.bits;
-        while (m != 0ULL)
+        WorldMask winMask = WorldMask::None(fast.possibleWorlds.count);
+        fast.possibleWorlds.ForEachWorld([&](const unsigned w)
         {
-          const unsigned w = static_cast<unsigned>(__builtin_ctzll(m));
-          m &= (m - 1ULL);
           if (fast.maxTricksWon + FastRemainingTricksInWorld(fast, w) >=
               fast.contractTargetTricks)
           {
-            winBits |= (1ULL << w);
+            winMask.SetBit(w);
           }
-        }
+        });
         if (context.bridgeSearch.hasOptimisticValues)
         {
-          std::uint64_t om = context.bridgeSearch.optimisticValues.valid.bits;
-          while (om != 0ULL)
+          context.bridgeSearch.optimisticValues.valid.ForEachWorld([&](const unsigned i)
           {
-            const unsigned i = static_cast<unsigned>(__builtin_ctzll(om));
-            om &= (om - 1ULL);
             if (context.bridgeSearch.optimisticValues.values[i] > 0)
-              winBits |= (1ULL << i);
-          }
+              winMask.SetBit(i);
+          });
         }
         return OutcomeVector::MakeBinary(
-          fast.possibleWorlds.count, fast.possibleWorlds.bits, winBits);
+          fast.possibleWorlds.count, fast.possibleWorlds, winMask);
       }
 
       OutcomeVector optimistic(fast.possibleWorlds.count);
       optimistic.valid = fast.possibleWorlds;
-      std::uint64_t m = fast.possibleWorlds.bits;
-      while (m != 0ULL)
+      fast.possibleWorlds.ForEachWorld([&](const unsigned w)
       {
-        const unsigned w = static_cast<unsigned>(__builtin_ctzll(m));
-        m &= (m - 1ULL);
         optimistic.values[w] = fast.maxTricksWon +
           FastRemainingTricksInWorld(fast, w);
-      }
+      });
 
       if (context.bridgeSearch.hasOptimisticValues)
       {
-        std::uint64_t om = context.bridgeSearch.optimisticValues.valid.bits;
-        while (om != 0ULL)
+        context.bridgeSearch.optimisticValues.valid.ForEachWorld([&](const unsigned i)
         {
-          const unsigned i = static_cast<unsigned>(__builtin_ctzll(om));
-          om &= (om - 1ULL);
           optimistic.values[i] = max(
             static_cast<int>(optimistic.values[i]),
             static_cast<int>(context.bridgeSearch.optimisticValues.values[i]));
-        }
+        });
       }
       return optimistic;
     }
 
-    bool ShouldFastBridgeAlphaCut(
+    static bool ShouldFastBridgeAlphaCut(
       const FastBridgeState& fast,
       const WorldMask& usefulWorlds,
       const ParetoFront& front,
@@ -2313,7 +2450,7 @@ namespace alpha_mu
       return false;
     }
 
-    ParetoFront MakeFastBridgeZeroFront(const FastBridgeState& fast)
+    static ParetoFront MakeFastBridgeZeroFront(const FastBridgeState& fast)
     {
       if (fast.objective == ALPHA_MU_OBJECTIVE_CONTRACT_TARGET)
         return MakeFastBridgeBinaryConstantFront(fast, false);
@@ -2325,8 +2462,8 @@ namespace alpha_mu
       return front;
     }
 
-    ParetoFront SearchFastBridgeStateExactImpl(
-      const FastBridgeState& fast,
+    static ParetoFront SearchFastBridgeStateExactImpl(
+      FastBridgeState& fast,
       const int tricksRemaining,
       const unsigned ply,
       FastSearchTables& tables,
@@ -2362,8 +2499,7 @@ namespace alpha_mu
 
       if (usefulWorlds.PopCount() == 1U)
       {
-        const unsigned world = static_cast<unsigned>(
-          __builtin_ctzll(usefulWorlds.bits));
+        const unsigned world = usefulWorlds.FirstSetWorld();
         if (FastRemainingTricksInWorld(fast, world) >= 3)
         {
           if (exactComplete != NULL)
@@ -2389,9 +2525,9 @@ namespace alpha_mu
       }
 
       BridgeMove moves[52];
-      std::uint64_t moveWorldBits[52];
+      WorldMask moveWorlds[52];
       const unsigned moveCount = GenerateFastBridgeMoves(
-        fast, context.bridgeSearch.collapseEquivalentMoves, moves, moveWorldBits);
+        fast, context.bridgeSearch.collapseEquivalentMoves, moves, moveWorlds);
       if (moveCount == 0U)
       {
         NoteNoMoveLeafCut();
@@ -2401,7 +2537,7 @@ namespace alpha_mu
       }
 
       OrderFastBridgeMoves(fast, usefulWorlds, ply, tables, nullptr, context,
-        moveCount, moves, moveWorldBits);
+        moveCount, moves, moveWorlds);
 
       const bool savedHasUseful = context.bridgeSearch.hasUsefulWorlds;
       const WorldMask savedUseful = context.bridgeSearch.usefulWorlds;
@@ -2414,17 +2550,19 @@ namespace alpha_mu
         if (pushedUpper)
           context.bridgeSearch.upperMaxFronts.push_back(&front);
 
-        FastBridgeState childState;
         for (unsigned i = 0U; i < moveCount; i++)
         {
-          const bool trickDone = PlayFastBridgeMove(fast, moves[i], childState);
+          FastBridgeMoveUndo undo;
+          const bool trickDone =
+            MakeFastBridgeMoveInPlace(fast, moves[i], moveWorlds[i], undo);
           const int nextDepth = tricksRemaining - (trickDone ? 1 : 0);
           context.bridgeSearch.hasUsefulWorlds = true;
           context.bridgeSearch.usefulWorlds =
-            usefulWorlds.Intersection(childState.possibleWorlds);
+            usefulWorlds.Intersection(fast.possibleWorlds);
           bool childComplete = false;
           const ParetoFront childFront = SearchFastBridgeStateExactImpl(
-            childState, nextDepth, ply + 1U, tables, context, &childComplete);
+            fast, nextDepth, ply + 1U, tables, context, &childComplete);
+          UnmakeFastBridgeMoveInPlace(fast, undo);
           front = ParetoFront::MaxMerge(front, childFront);
           complete = complete && childComplete;
           if (context.bridgeSearch.enableAncestorCuts &&
@@ -2451,17 +2589,19 @@ namespace alpha_mu
       bool initialized = false;
       WorldMask currentUseful = usefulWorlds;
       bool complete = true;
-      FastBridgeState childState;
       for (unsigned i = 0U; i < moveCount; i++)
       {
-        const bool trickDone = PlayFastBridgeMove(fast, moves[i], childState);
+        FastBridgeMoveUndo undo;
+        const bool trickDone =
+          MakeFastBridgeMoveInPlace(fast, moves[i], moveWorlds[i], undo);
         const int nextDepth = tricksRemaining - (trickDone ? 1 : 0);
         context.bridgeSearch.hasUsefulWorlds = true;
         context.bridgeSearch.usefulWorlds =
-          currentUseful.Intersection(childState.possibleWorlds);
+          currentUseful.Intersection(fast.possibleWorlds);
         bool childComplete = false;
         const ParetoFront childFront = SearchFastBridgeStateExactImpl(
-          childState, nextDepth, ply + 1U, tables, context, &childComplete);
+          fast, nextDepth, ply + 1U, tables, context, &childComplete);
+        UnmakeFastBridgeMoveInPlace(fast, undo);
         complete = complete && childComplete;
         if (! initialized)
         {
@@ -2495,19 +2635,20 @@ namespace alpha_mu
       return front;
     }
 
-    ParetoFront SearchFastBridgeStateExact(
+    static ParetoFront SearchFastBridgeStateExact(
       const FastBridgeState& fast,
       const int tricksRemaining,
       SearchExecutionContext& context,
       bool * exactComplete)
     {
+      FastBridgeState working(fast);
       FastSearchTables tables;
       return SearchFastBridgeStateExactImpl(
-        fast, tricksRemaining, 0U, tables, context, exactComplete);
+        working, tricksRemaining, 0U, tables, context, exactComplete);
     }
 
-    ParetoFront SearchFastBridgeStateWithTTExactImpl(
-      const FastBridgeState& fast,
+    static ParetoFront SearchFastBridgeStateWithTTExactImpl(
+      FastBridgeState& fast,
       const int tricksRemaining,
       const unsigned ply,
       FastSearchTables& tables,
@@ -2534,6 +2675,7 @@ namespace alpha_mu
 
       const bool maximizingNode = (SeatSide(fast.playerToMove) == fast.maxSide);
       const unsigned long long hash = fast.zobristHash;
+      const unsigned long long usefulTag = HashWorldMaskTag(usefulWorlds);
       BridgeMove ttBestMove(-1, '\0');
       bool hasTTBestMove = false;
 
@@ -2548,7 +2690,7 @@ namespace alpha_mu
         unsigned probeCollisions = 0U;
         if (tt->ProbeCopy(
               hash,
-              usefulWorlds.bits,
+              usefulTag,
               ttDepth,
               entrySnap,
               &cachedFront,
@@ -2628,7 +2770,7 @@ namespace alpha_mu
         {
           if (ttStats != NULL)
             ttStats->stores++;
-          tt->Store(hash, usefulWorlds.bits, zeroFront,
+          tt->Store(hash, usefulTag, zeroFront,
             kTTExactTerminalDepth, TT_BOUND_EXACT);
         }
         return zeroFront;
@@ -2645,7 +2787,7 @@ namespace alpha_mu
         {
           if (ttStats != NULL)
             ttStats->stores++;
-          tt->Store(hash, usefulWorlds.bits, earlyContractFront,
+          tt->Store(hash, usefulTag, earlyContractFront,
             kTTExactTerminalDepth, TT_BOUND_EXACT);
         }
         return earlyContractFront;
@@ -2653,8 +2795,7 @@ namespace alpha_mu
 
       if (usefulWorlds.PopCount() == 1U)
       {
-        const unsigned world = static_cast<unsigned>(
-          __builtin_ctzll(usefulWorlds.bits));
+        const unsigned world = usefulWorlds.FirstSetWorld();
         if (FastRemainingTricksInWorld(fast, world) >= 3)
         {
           ParetoFront singleFront(fast.possibleWorlds.count);
@@ -2680,7 +2821,7 @@ namespace alpha_mu
           {
             if (ttStats != NULL)
               ttStats->stores++;
-            tt->Store(hash, usefulWorlds.bits, singleFront,
+            tt->Store(hash, usefulTag, singleFront,
               kTTExactTerminalDepth, TT_BOUND_EXACT);
           }
           return singleFront;
@@ -2699,15 +2840,15 @@ namespace alpha_mu
         {
           if (ttStats != NULL)
             ttStats->stores++;
-          tt->Store(hash, usefulWorlds.bits, leafFront, 0U, TT_BOUND_EXACT);
+          tt->Store(hash, usefulTag, leafFront, 0U, TT_BOUND_EXACT);
         }
         return leafFront;
       }
 
       BridgeMove moves[52];
-      std::uint64_t moveWorldBits[52];
+      WorldMask moveWorlds[52];
       const unsigned moveCount = GenerateFastBridgeMoves(
-        fast, context.bridgeSearch.collapseEquivalentMoves, moves, moveWorldBits);
+        fast, context.bridgeSearch.collapseEquivalentMoves, moves, moveWorlds);
       if (moveCount == 0U)
       {
         NoteNoMoveLeafCut();
@@ -2720,7 +2861,7 @@ namespace alpha_mu
         {
           if (ttStats != NULL)
             ttStats->stores++;
-          tt->Store(hash, usefulWorlds.bits, leafFront,
+          tt->Store(hash, usefulTag, leafFront,
             kTTExactTerminalDepth, TT_BOUND_EXACT);
         }
         return leafFront;
@@ -2728,7 +2869,7 @@ namespace alpha_mu
 
       OrderFastBridgeMoves(fast, usefulWorlds, ply, tables,
         (hasTTBestMove ? &ttBestMove : nullptr), context,
-        moveCount, moves, moveWorldBits);
+        moveCount, moves, moveWorlds);
 
       ParetoFront front(fast.possibleWorlds.count);
       ParetoFront winningChildFront(fast.possibleWorlds.count);
@@ -2748,19 +2889,21 @@ namespace alpha_mu
         if (pushedUpper)
           context.bridgeSearch.upperMaxFronts.push_back(&front);
 
-        FastBridgeState childState;
         for (unsigned i = 0U; i < moveCount; i++)
         {
-          const bool trickDone = PlayFastBridgeMove(fast, moves[i], childState);
+          FastBridgeMoveUndo undo;
+          const bool trickDone =
+            MakeFastBridgeMoveInPlace(fast, moves[i], moveWorlds[i], undo);
           const int nextDepth = tricksRemaining - (trickDone ? 1 : 0);
           context.bridgeSearch.hasUsefulWorlds = true;
           context.bridgeSearch.usefulWorlds =
-            usefulWorlds.Intersection(childState.possibleWorlds);
+            usefulWorlds.Intersection(fast.possibleWorlds);
           bool childComplete = false;
           bool childUpperSound = false;
           const ParetoFront childFront = SearchFastBridgeStateWithTTExactImpl(
-            childState, nextDepth, ply + 1U, tables, context, tt, ttStats,
+            fast, nextDepth, ply + 1U, tables, context, tt, ttStats,
             &childComplete, &childUpperSound);
+          UnmakeFastBridgeMoveInPlace(fast, undo);
           const double childMu = childFront.Mu();
           if (childMu > selectedBestScore)
           {
@@ -2794,19 +2937,21 @@ namespace alpha_mu
       {
         bool initialized = false;
         WorldMask currentUseful = usefulWorlds;
-        FastBridgeState childState;
         for (unsigned i = 0U; i < moveCount; i++)
         {
-          const bool trickDone = PlayFastBridgeMove(fast, moves[i], childState);
+          FastBridgeMoveUndo undo;
+          const bool trickDone =
+            MakeFastBridgeMoveInPlace(fast, moves[i], moveWorlds[i], undo);
           const int nextDepth = tricksRemaining - (trickDone ? 1 : 0);
           context.bridgeSearch.hasUsefulWorlds = true;
           context.bridgeSearch.usefulWorlds =
-            currentUseful.Intersection(childState.possibleWorlds);
+            currentUseful.Intersection(fast.possibleWorlds);
           bool childComplete = false;
           bool childUpperSound = false;
           const ParetoFront childFront = SearchFastBridgeStateWithTTExactImpl(
-            childState, nextDepth, ply + 1U, tables, context, tt, ttStats,
+            fast, nextDepth, ply + 1U, tables, context, tt, ttStats,
             &childComplete, &childUpperSound);
+          UnmakeFastBridgeMoveInPlace(fast, undo);
           const double childMu = childFront.Mu();
           if (childMu < selectedBestScore)
           {
@@ -2852,14 +2997,14 @@ namespace alpha_mu
         {
           if (ttStats != NULL)
             ttStats->stores++;
-          tt->StoreWithMove(hash, usefulWorlds.bits, &front, ttDepth,
+          tt->StoreWithMove(hash, usefulTag, &front, ttDepth,
             TT_BOUND_EXACT, &selectedBestMove);
         }
         else if (maximizingNode && cutByWin && winningChildExact)
         {
           if (ttStats != NULL)
             ttStats->stores++;
-          tt->StoreWithMove(hash, usefulWorlds.bits, &winningChildFront, ttDepth,
+          tt->StoreWithMove(hash, usefulTag, &winningChildFront, ttDepth,
             TT_BOUND_LOWER, &selectedBestMove);
         }
         else if (! maximizingNode && cutByAlpha && upperSound)
@@ -2877,18 +3022,18 @@ namespace alpha_mu
           {
             if (ttStats != NULL)
               ttStats->stores++;
-            tt->StoreWithMove(hash, usefulWorlds.bits, &front, ttDepth,
+            tt->StoreWithMove(hash, usefulTag, &front, ttDepth,
               TT_BOUND_UPPER, &selectedBestMove);
           }
           else
           {
-            tt->StoreWithMove(hash, usefulWorlds.bits, nullptr, ttDepth,
+            tt->StoreWithMove(hash, usefulTag, nullptr, ttDepth,
               TT_BOUND_MOVE_ONLY, &selectedBestMove);
           }
         }
         else
         {
-          tt->StoreWithMove(hash, usefulWorlds.bits, nullptr, ttDepth,
+          tt->StoreWithMove(hash, usefulTag, nullptr, ttDepth,
             TT_BOUND_MOVE_ONLY, &selectedBestMove);
         }
       }
@@ -2900,7 +3045,7 @@ namespace alpha_mu
       return front;
     }
 
-    ParetoFront SearchFastBridgeStateWithTTExact(
+    static ParetoFront SearchFastBridgeStateWithTTExact(
       const FastBridgeState& fast,
       const int tricksRemaining,
       SearchExecutionContext& context,
@@ -2908,12 +3053,14 @@ namespace alpha_mu
       BridgeTTStats * ttStats,
       bool * exactComplete)
     {
+      FastBridgeState working(fast);
       FastSearchTables tables;
       bool upperSound = false;
       return SearchFastBridgeStateWithTTExactImpl(
-        fast, tricksRemaining, 0U, tables, context, tt, ttStats,
+        working, tricksRemaining, 0U, tables, context, tt, ttStats,
         exactComplete, &upperSound);
     }
+    };
   }
 
   int RemainingTricksInWorld(
@@ -3095,7 +3242,7 @@ namespace alpha_mu
             state.leadSuit, move))
         continue;
 
-      next.possibleWorlds.bits |= (1ULL << i);
+      next.possibleWorlds.SetBit(i);
       RemoveCardFromWorld(next.worlds[i], state.playerToMove, move);
     }
 
@@ -3142,11 +3289,21 @@ namespace alpha_mu
   vector<BridgeMove> GenerateEquivalentCollapsedBridgeMoves(
     const BridgeState& state)
   {
-    const FastBridgeState fast = MakeFastBridgeState(state);
     BridgeMove moves[52];
-    std::uint64_t moveWorldBits[52];
-    const unsigned count = GenerateFastBridgeMoves(
-      fast, true, moves, moveWorldBits);
+    WorldMask moveWorlds[52];
+    unsigned count = 0U;
+    if (state.possibleWorlds.count <= 64U)
+    {
+      using Engine = FastBridgeEngine<64U>;
+      const Engine::FastBridgeState fast = Engine::MakeFastBridgeState(state);
+      count = Engine::GenerateFastBridgeMoves(fast, true, moves, moveWorlds);
+    }
+    else
+    {
+      using Engine = FastBridgeEngine<kMaxAlphaMuWorlds>;
+      const Engine::FastBridgeState fast = Engine::MakeFastBridgeState(state);
+      count = Engine::GenerateFastBridgeMoves(fast, true, moves, moveWorlds);
+    }
     return vector<BridgeMove>(moves, moves + count);
   }
 
@@ -3156,11 +3313,11 @@ namespace alpha_mu
     ParetoFront front(state.possibleWorlds.count);
     if (state.objective == ALPHA_MU_OBJECTIVE_CONTRACT_TARGET)
     {
-      const std::uint64_t winBits =
+      const WorldMask winMask =
         (state.maxTricksWon >= state.contractTargetTricks ?
-          state.possibleWorlds.bits : 0ULL);
+          state.possibleWorlds : WorldMask::None(state.possibleWorlds.count));
       front.Insert(OutcomeVector::MakeBinary(
-        state.possibleWorlds.count, state.possibleWorlds.bits, winBits));
+        state.possibleWorlds.count, state.possibleWorlds, winMask));
       return front;
     }
     OutcomeVector vec(state.possibleWorlds.count);
@@ -3189,8 +3346,11 @@ namespace alpha_mu
         DebugCheckDDSLeafWorld(state, state.worlds[i], i);
     }
 #endif
-    const FastBridgeState fast = MakeFastBridgeState(state);
-    const ParetoFront front = MakeFastBridgeDDSLeafFront(fast, context);
+    const ParetoFront front = (state.possibleWorlds.count <= 64U ?
+      FastBridgeEngine<64U>::MakeFastBridgeDDSLeafFront(
+        FastBridgeEngine<64U>::MakeFastBridgeState(state), context) :
+      FastBridgeEngine<kMaxAlphaMuWorlds>::MakeFastBridgeDDSLeafFront(
+        FastBridgeEngine<kMaxAlphaMuWorlds>::MakeFastBridgeState(state), context));
 #ifndef NDEBUG
     DebugCheckFrontForBridgeState(front, state,
       "MakeBridgeDDSLeafFront");
@@ -3233,10 +3393,11 @@ namespace alpha_mu
       return static_cast<unsigned>(min(requested, min(avail, 64)));
     }
 
+    template <unsigned MaxWorlds>
     void ComputeRootMoveEquivalenceReps(
-      const FastBridgeState& rootFast,
+      const typename FastBridgeEngine<MaxWorlds>::FastBridgeState& rootFast,
       const vector<BridgeChild>& children,
-      const FastBridgeState (&childFast)[52],
+      const vector<typename FastBridgeEngine<MaxWorlds>::FastBridgeState>& childFast,
       unsigned (&repIndex)[52])
     {
       const unsigned n = static_cast<unsigned>(children.size());
@@ -3270,17 +3431,14 @@ namespace alpha_mu
       {
         const int suit = children[i].move.suit;
         std::uint16_t oth = trickSuitMask[suit];
-        std::uint64_t m = childFast[i].possibleWorlds.bits;
-        while (m != 0ULL)
+        childFast[i].possibleWorlds.ForEachWorld([&](const unsigned w)
         {
-          const unsigned w = static_cast<unsigned>(__builtin_ctzll(m));
-          m &= (m - 1ULL);
           oth = static_cast<std::uint16_t>(
             oth |
             rootFast.holdings[w][p1][suit] |
             rootFast.holdings[w][p2][suit] |
             rootFast.holdings[w][p3][suit]);
-        }
+        });
         otherUnionCache[i] = oth;
       }
 
@@ -3291,14 +3449,14 @@ namespace alpha_mu
         const int suitI = children[i].move.suit;
         const unsigned rvI = static_cast<unsigned>(
           RankValue(children[i].move.rank));
-        const std::uint64_t worldsI = childFast[i].possibleWorlds.bits;
+        const WorldMask& worldsI = childFast[i].possibleWorlds;
         const unsigned othI = static_cast<unsigned>(otherUnionCache[i]);
 
         for (unsigned j = i + 1U; j < n; j++)
         {
           if (children[j].move.suit != suitI)
             break;
-          if (childFast[j].possibleWorlds.bits != worldsI)
+          if (! (childFast[j].possibleWorlds == worldsI))
             continue;
           const unsigned rvJ = static_cast<unsigned>(
             RankValue(children[j].move.rank));
@@ -3312,8 +3470,9 @@ namespace alpha_mu
       }
     }
 
+    template <unsigned MaxWorlds>
     void BuildOrderedRootRepresentatives(
-      const FastBridgeState& rootFast,
+      const typename FastBridgeEngine<MaxWorlds>::FastBridgeState& rootFast,
       const vector<BridgeChild>& children,
       const unsigned (&repIndex)[52],
       const SearchExecutionContext& context,
@@ -3347,7 +3506,7 @@ namespace alpha_mu
         BridgeTTEntry rootEntry;
         if (tt->ProbeCopy(
               rootFast.zobristHash,
-              usefulWorlds.bits,
+              HashWorldMaskTag(usefulWorlds),
               0U,
               rootEntry,
               nullptr,
@@ -3402,7 +3561,8 @@ namespace alpha_mu
       }
     };
 
-    BridgeRootReport AnalyzeBridgeRootImpl(
+    template <unsigned MaxWorlds>
+    BridgeRootReport AnalyzeBridgeRootTyped(
       const BridgeState& state,
       const int tricksRemaining,
       const SearchExecutionContext& context,
@@ -3411,6 +3571,9 @@ namespace alpha_mu
       BridgeTTStats * const ttStats,
       const BridgeRootReport * const previousReport)
     {
+      using Engine = FastBridgeEngine<MaxWorlds>;
+      using FastState = typename Engine::FastBridgeState;
+
       BridgeRootReport report(state.possibleWorlds.count);
       if (state.possibleWorlds.Empty())
         return report;
@@ -3451,19 +3614,19 @@ namespace alpha_mu
       Check(childCount <= 52U,
         "AnalyzeBridgeRootImpl expects at most 52 legal root moves");
 
-      const FastBridgeState rootFast = MakeFastBridgeState(state);
-      FastBridgeState childFast[52];
+      const FastState rootFast = Engine::MakeFastBridgeState(state);
+      vector<FastState> childFast(childCount);
       int childNextDepth[52];
       for (unsigned i = 0U; i < childCount; i++)
       {
         const bool trickDone =
-          PlayFastBridgeMove(rootFast, children[i].move, childFast[i]);
+          Engine::PlayFastBridgeMove(rootFast, children[i].move, childFast[i]);
         childNextDepth[i] = tricksRemaining - (trickDone ? 1 : 0);
       }
 
       unsigned repIndex[52];
       if (! hasPrevOrder && context.bridgeSearch.collapseEquivalentMoves)
-        ComputeRootMoveEquivalenceReps(rootFast, children, childFast, repIndex);
+        ComputeRootMoveEquivalenceReps<MaxWorlds>(rootFast, children, childFast, repIndex);
       else
       {
         for (unsigned i = 0U; i < childCount; i++)
@@ -3482,7 +3645,7 @@ namespace alpha_mu
       }
 
       vector<unsigned> repOrder;
-      BuildOrderedRootRepresentatives(
+      BuildOrderedRootRepresentatives<MaxWorlds>(
         rootFast,
         children,
         repIndex,
@@ -3560,7 +3723,7 @@ namespace alpha_mu
           bool childUpperSound = false;
           if (useTT)
           {
-            rec.front = SearchFastBridgeStateWithTTExactImpl(
+            rec.front = Engine::SearchFastBridgeStateWithTTExactImpl(
               childFast[idx],
               childNextDepth[idx],
               0U,
@@ -3573,7 +3736,7 @@ namespace alpha_mu
           }
           else
           {
-            rec.front = SearchFastBridgeStateExactImpl(
+            rec.front = Engine::SearchFastBridgeStateExactImpl(
               childFast[idx],
               childNextDepth[idx],
               0U,
@@ -3672,7 +3835,10 @@ namespace alpha_mu
         // For deeper trees (depth >= 3) or narrower world sets (< 16 worlds),
         // parallel YBWC root workers saturate all P-cores across the search tree.
         const bool shallowWideLeafRegime =
-          (tricksRemaining <= 2 && activeWorldCount >= 16U);
+          (tricksRemaining <= 1 && activeWorldCount >= 32U) ||
+          (tricksRemaining <= 2 &&
+           state.objective == ALPHA_MU_OBJECTIVE_CONTRACT_TARGET &&
+           activeWorldCount >= 16U);
         const bool runParallelYoung =
           (context.workerPool == nullptr) &&
           (poolWorkers > 1U) &&
@@ -3796,12 +3962,13 @@ namespace alpha_mu
 #if defined(__APPLE__) && defined(DDS_THREADS_GCD)
           const auto * const workerFnPtr = &runWorkerLoop;
           dispatch_apply(youngWorkers,
-            dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+            dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0),
             ^(size_t w)
           {
-            (void) pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+            (void) pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
             (*workerFnPtr)(w);
           });
+          (void) pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 #else
           vector<thread> threads;
           threads.reserve(youngWorkers);
@@ -3916,7 +4083,7 @@ namespace alpha_mu
             const OutcomeVector& other = report.rootFront.vectors[vj];
             if (cand.valid == other.valid)
               continue;
-            if ((cand.valid.bits & ~other.valid.bits) == 0ULL &&
+            if (cand.valid.IsSubsetOf(other.valid) &&
                 other.RestrictToUseful(cand.valid).Dominates(cand))
             {
               absorbedByFull = true;
@@ -3965,7 +4132,7 @@ namespace alpha_mu
             static_cast<int>(kTTExactTerminalDepth) - 1 : tricksRemaining));
         tt->StoreWithMove(
           rootFast.zobristHash,
-          rootUseful.bits,
+          HashWorldMaskTag(rootUseful),
           nullptr,
           rootTTDepth,
           TT_BOUND_MOVE_ONLY,
@@ -3975,6 +4142,24 @@ namespace alpha_mu
       report.validWorlds = report.rootFront.ValidWorlds();
       report.usefulWorlds = report.rootFront.UsefulWorlds();
       return report;
+    }
+
+    BridgeRootReport AnalyzeBridgeRootImpl(
+      const BridgeState& state,
+      const int tricksRemaining,
+      const SearchExecutionContext& context,
+      const bool useTT,
+      BridgeTranspositionTable * const tt,
+      BridgeTTStats * const ttStats,
+      const BridgeRootReport * const previousReport)
+    {
+      if (state.possibleWorlds.count <= 64U)
+      {
+        return AnalyzeBridgeRootTyped<64U>(
+          state, tricksRemaining, context, useTT, tt, ttStats, previousReport);
+      }
+      return AnalyzeBridgeRootTyped<kMaxAlphaMuWorlds>(
+        state, tricksRemaining, context, useTT, tt, ttStats, previousReport);
     }
   }
 
@@ -4035,11 +4220,15 @@ namespace alpha_mu
       }
     }
 
-    const FastBridgeState fast = MakeFastBridgeState(state);
     SearchExecutionContext mutableContext(context);
     mutableContext.bridgeSearch.upperMaxFronts.reserve(16U);
-    const ParetoFront front = SearchFastBridgeStateExact(
-      fast, tricksRemaining, mutableContext, exactComplete);
+    const ParetoFront front = (state.possibleWorlds.count <= 64U ?
+      FastBridgeEngine<64U>::SearchFastBridgeStateExact(
+        FastBridgeEngine<64U>::MakeFastBridgeState(state),
+        tricksRemaining, mutableContext, exactComplete) :
+      FastBridgeEngine<kMaxAlphaMuWorlds>::SearchFastBridgeStateExact(
+        FastBridgeEngine<kMaxAlphaMuWorlds>::MakeFastBridgeState(state),
+        tricksRemaining, mutableContext, exactComplete));
 #ifndef NDEBUG
     DebugCheckFrontForBridgeState(front, state,
       "SearchBridgeStateInternalExact result");
@@ -4140,11 +4329,15 @@ namespace alpha_mu
       }
     }
 
-    const FastBridgeState fast = MakeFastBridgeState(state);
     SearchExecutionContext mutableContext(context);
     mutableContext.bridgeSearch.upperMaxFronts.reserve(16U);
-    const ParetoFront front = SearchFastBridgeStateWithTTExact(
-      fast, tricksRemaining, mutableContext, tt, ttStats, exactComplete);
+    const ParetoFront front = (state.possibleWorlds.count <= 64U ?
+      FastBridgeEngine<64U>::SearchFastBridgeStateWithTTExact(
+        FastBridgeEngine<64U>::MakeFastBridgeState(state),
+        tricksRemaining, mutableContext, tt, ttStats, exactComplete) :
+      FastBridgeEngine<kMaxAlphaMuWorlds>::SearchFastBridgeStateWithTTExact(
+        FastBridgeEngine<kMaxAlphaMuWorlds>::MakeFastBridgeState(state),
+        tricksRemaining, mutableContext, tt, ttStats, exactComplete));
 #ifndef NDEBUG
     DebugCheckFrontForBridgeState(front, state,
       "SearchBridgeStateWithTTExact result");
@@ -4455,7 +4648,7 @@ namespace alpha_mu
   {
     const HistoryDerivedWorldSpec spec =
       BuildWorldSpecFromDeal(fullDeal, declarerSeat, playedCards);
-    const HistoryDerivedConstructionResult constructed =
+    HistoryDerivedConstructionResult constructed =
       ConstructCandidateWorldsFromHistory(spec, information);
 
     BridgeInformationState pipelineInformation(information);
@@ -4464,14 +4657,15 @@ namespace alpha_mu
     pipelineInformation.deriveFollowSuitConstraints = false;
     pipelineInformation.playHistory.clear();
     pipelineInformation.currentTrickHistory.clear();
-    const DecisionWorldPipelineResult pipeline =
-      BuildDecisionWorldPipeline(constructed.worlds, pipelineInformation);
+    DecisionWorldPipelineResult pipeline =
+      BuildDecisionWorldPipeline(std::move(constructed.worlds),
+        pipelineInformation);
     if (worldGenerationStats != NULL)
       *worldGenerationStats = pipeline.stats;
-    if (decisionWorldPipeline != NULL)
-      *decisionWorldPipeline = pipeline;
 
-    const vector<ParsedWorld>& worlds = pipeline.activeWorlds;
+    vector<ParsedWorld> worlds = pipeline.activeWorlds;
+    if (decisionWorldPipeline != NULL)
+      *decisionWorldPipeline = std::move(pipeline);
 
     const WorldMask possibleMask = WorldMask::All(
       static_cast<unsigned>(worlds.size()));
@@ -4486,7 +4680,7 @@ namespace alpha_mu
 #endif
 
     BridgeState state;
-    state.worlds = worlds;
+    state.worlds = std::move(worlds);
     state.possibleWorlds = possibleMask;
 
     const int trumpSuit = (fullDeal.trump == 4 ? -1 : fullDeal.trump);

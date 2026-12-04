@@ -86,7 +86,8 @@ WARN_FLAGS	= 		\
 	-Wno-long-long		\
 	-Wno-format
 
-RELEASE_OPT_FLAGS	= -O3 -flto $(M1_MAX_RELEASE_FLAGS)
+LTO_FLAG		?= -flto=full
+RELEASE_OPT_FLAGS	= -O3 $(LTO_FLAG) $(M1_MAX_RELEASE_FLAGS)
 PROFILE_OPT_FLAGS	= -O2 -g -fno-omit-frame-pointer
 
 ifeq ($(PROFILE_BUILD),1)
@@ -166,6 +167,7 @@ PLAYREG_OBJ_FILES	= $(OBJ_DIR)/$(PLAYREG).o $(OBJ_DIR)/examples/hands.o
 
 ALPHAMU_LOCAL_SOURCE_FILES	=	\
 	parse.cpp		\
+	alpha_mu_bench_io.cpp	\
 	alpha_mu_tests.cpp	\
 	alpha_mu.cpp
 
@@ -243,13 +245,13 @@ pgo_use_binaries:
 
 itest:	$(ITEST_BIN)
 
-$(DTEST_BIN):	$(DTEST_OBJ_FILES)
+$(DTEST_BIN):	$(DTEST_OBJ_FILES) $(DDS_BUILD_DIR)/lib$(DLLBASE).so
 	@mkdir -p $(dir $@)
 	@rm -f $@
 	$(CC) $(COMPILE_FLAGS) $(LINK1_FLAGS) $(DTEST_OBJ_FILES) \
 		$(LINK2_FLAGS) -o $@
 
-$(REGAPI_BIN):	$(REGAPI_OBJ_FILES)
+$(REGAPI_BIN):	$(REGAPI_OBJ_FILES) $(DDS_BUILD_DIR)/lib$(DLLBASE).so
 	@mkdir -p $(dir $@)
 	@rm -f $@
 	$(CC) $(COMPILE_FLAGS) $(LINK1_FLAGS) $(REGAPI_OBJ_FILES) \
@@ -261,19 +263,19 @@ $(TIMERREG_BIN):	$(TIMERREG_OBJ_FILES)
 	$(CC) $(COMPILE_FLAGS) $(LINK1_FLAGS) $(TIMERREG_OBJ_FILES) \
 		$(LINK3_FLAGS) -o $@
 
-$(PLAYREG_BIN):	$(PLAYREG_OBJ_FILES)
+$(PLAYREG_BIN):	$(PLAYREG_OBJ_FILES) $(DDS_BUILD_DIR)/lib$(DLLBASE).so
 	@mkdir -p $(dir $@)
 	@rm -f $@
 	$(CC) $(COMPILE_FLAGS) $(LINK1_FLAGS) $(PLAYREG_OBJ_FILES) \
 		$(LINK2_FLAGS) -o $@
 
-$(ALPHAMU_BIN):	$(ALPHAMU_OBJ_FILES)
+$(ALPHAMU_BIN):	$(ALPHAMU_OBJ_FILES) $(DDS_BUILD_DIR)/lib$(DLLBASE).so
 	@mkdir -p $(dir $@)
 	@rm -f $@
 	$(CC) $(COMPILE_FLAGS) $(LINK1_FLAGS) $(ALPHAMU_OBJ_FILES) \
 		$(LINK2_FLAGS) -o $@
 
-$(MOVESORTBENCH_BIN):	$(MOVESORTBENCH_OBJ_FILES)
+$(MOVESORTBENCH_BIN):	$(MOVESORTBENCH_OBJ_FILES) $(DDS_BUILD_DIR)/lib$(DLLBASE).so
 	@mkdir -p $(dir $@)
 	@rm -f $@
 	$(CC) $(COMPILE_FLAGS) $(LINK1_FLAGS) $(MOVESORTBENCH_OBJ_FILES) \

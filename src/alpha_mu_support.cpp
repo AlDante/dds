@@ -422,76 +422,32 @@ namespace alpha_mu
     return parts;
   }
 
-  PBNBoardRecord LoadPBNBoardRecord(const string& filePath)
+  static PBNBoardRecord FinalizePBNBoardSection(
+    const string& filePath,
+    const string& boardLabel,
+    const bool haveDeal,
+    const bool haveDeclarer,
+    const bool haveContract,
+    const dealPBN& dealRaw,
+    const int declarerSeat,
+    const int contractLevel,
+    const string& playLeaderToken,
+    const vector<string>& playTokens)
   {
-    ifstream fin(filePath.c_str());
-    Check(fin.is_open(),
-      string("could not open PBN file ") + filePath);
-
-    PBNBoardRecord board;
-    board.sourcePath = filePath;
-
-    bool haveDeal = false;
-    bool haveDeclarer = false;
-    bool haveContract = false;
-    bool inPlaySection = false;
-    string playLeaderToken;
-    vector<string> playTokens;
-
-    string line;
-    while (getline(fin, line))
-    {
-      string tag;
-      string value;
-      if (TryParsePBNTagLine(line, tag, value))
-      {
-        const string upperTag = UppercaseText(tag);
-        if (upperTag == "DEAL" && haveDeal)
-          break;
-
-        inPlaySection = false;
-        if (upperTag == "BOARD" && board.boardLabel.empty())
-          board.boardLabel = TrimText(value);
-        else if (upperTag == "DEAL" && ! haveDeal)
-        {
-          const string dealText = UppercaseText(TrimText(value));
-          Check(! dealText.empty(),
-            "PBN [Deal] should not be empty");
-          Check(dealText.size() < sizeof(board.deal.remainCards),
-            "PBN [Deal] should fit into dealPBN.remainCards");
-          CopyTruncated(board.deal.remainCards, dealText);
-          haveDeal = true;
-        }
-        else if (upperTag == "DECLARER" && ! haveDeclarer)
-        {
-          board.declarerSeat = ParsePBNSeatToken(value);
-          haveDeclarer = true;
-        }
-        else if (upperTag == "CONTRACT" && ! haveContract)
-        {
-          int trumpSuit = -1;
-          ParsePBNContract(value, board.contractLevel, trumpSuit);
-          board.deal.trump = (trumpSuit < 0 ? 4 : trumpSuit);
-          haveContract = true;
-        }
-        else if (upperTag == "PLAY")
-        {
-          playLeaderToken = TrimText(value);
-          inPlaySection = true;
-        }
-        continue;
-      }
-
-      if (inPlaySection)
-        AppendPlayTokens(line, playTokens);
-    }
-
     Check(haveDeal,
       "PBN exact recommendation requires a [Deal] tag");
     Check(haveDeclarer,
       "PBN exact recommendation requires a [Declarer] tag");
     Check(haveContract,
       "PBN exact recommendation requires a [Contract] tag");
+
+    PBNBoardRecord board;
+    board.sourcePath = filePath;
+    board.boardLabel = boardLabel;
+    board.deal = dealRaw;
+    board.declarerSeat = declarerSeat;
+    board.contractLevel = contractLevel;
+
     ValidateFullDealPBN(board.deal, "PBN [Deal]");
 
     board.deal.first = (board.declarerSeat + 1) % 4;
@@ -520,6 +476,107 @@ namespace alpha_mu
     }
 
     return board;
+  }
+
+  vector<PBNBoardRecord> LoadPBNBoardRecords(const string& filePath)
+  {
+    ifstream fin(filePath.c_str());
+    Check(fin.is_open(),
+      string("could not open PBN file ") + filePath);
+
+    vector<PBNBoardRecord> boards;
+    string boardLabel;
+    dealPBN dealRaw;
+    memset(&dealRaw, 0, sizeof(dealRaw));
+    int declarerSeat = 0;
+    int contractLevel = 0;
+    bool haveDeal = false;
+    bool haveDeclarer = false;
+    bool haveContract = false;
+    bool inPlaySection = false;
+    string playLeaderToken;
+    vector<string> playTokens;
+
+    const auto flushCurrent = [&]()
+    {
+      if (! haveDeal && ! haveDeclarer && ! haveContract && boardLabel.empty())
+        return;
+      boards.push_back(FinalizePBNBoardSection(
+        filePath, boardLabel, haveDeal, haveDeclarer, haveContract,
+        dealRaw, declarerSeat, contractLevel, playLeaderToken, playTokens));
+      boardLabel.clear();
+      memset(&dealRaw, 0, sizeof(dealRaw));
+      declarerSeat = 0;
+      contractLevel = 0;
+      haveDeal = false;
+      haveDeclarer = false;
+      haveContract = false;
+      inPlaySection = false;
+      playLeaderToken.clear();
+      playTokens.clear();
+    };
+
+    string line;
+    while (getline(fin, line))
+    {
+      string tag;
+      string value;
+      if (TryParsePBNTagLine(line, tag, value))
+      {
+        const string upperTag = UppercaseText(tag);
+        if (haveDeal &&
+            (upperTag == "DEAL" || upperTag == "EVENT" || upperTag == "BOARD"))
+        {
+          flushCurrent();
+        }
+
+        inPlaySection = false;
+        if (upperTag == "BOARD" && boardLabel.empty())
+          boardLabel = TrimText(value);
+        else if (upperTag == "DEAL" && ! haveDeal)
+        {
+          const string dealText = UppercaseText(TrimText(value));
+          Check(! dealText.empty(),
+            "PBN [Deal] should not be empty");
+          Check(dealText.size() < sizeof(dealRaw.remainCards),
+            "PBN [Deal] should fit into dealPBN.remainCards");
+          CopyTruncated(dealRaw.remainCards, dealText);
+          haveDeal = true;
+        }
+        else if (upperTag == "DECLARER" && ! haveDeclarer)
+        {
+          declarerSeat = ParsePBNSeatToken(value);
+          haveDeclarer = true;
+        }
+        else if (upperTag == "CONTRACT" && ! haveContract)
+        {
+          int trumpSuit = -1;
+          ParsePBNContract(value, contractLevel, trumpSuit);
+          dealRaw.trump = (trumpSuit < 0 ? 4 : trumpSuit);
+          haveContract = true;
+        }
+        else if (upperTag == "PLAY")
+        {
+          playLeaderToken = TrimText(value);
+          inPlaySection = true;
+        }
+        continue;
+      }
+
+      if (inPlaySection)
+        AppendPlayTokens(line, playTokens);
+    }
+
+    flushCurrent();
+    Check(! boards.empty(),
+      "PBN file did not contain any valid board records");
+    return boards;
+  }
+
+  PBNBoardRecord LoadPBNBoardRecord(const string& filePath)
+  {
+    const vector<PBNBoardRecord> boards = LoadPBNBoardRecords(filePath);
+    return boards[0];
   }
 
   ParsedWorld ParsePBNWorld(const string& pbn)
@@ -723,33 +780,6 @@ namespace alpha_mu
     return constraint.count;
   }
 
-  int RankOrder(const char rank)
-  {
-    switch (rank)
-    {
-      case '2': return 0;
-      case '3': return 1;
-      case '4': return 2;
-      case '5': return 3;
-      case '6': return 4;
-      case '7': return 5;
-      case '8': return 6;
-      case '9': return 7;
-      case 'T': return 8;
-      case 'J': return 9;
-      case 'Q': return 10;
-      case 'K': return 11;
-      case 'A': return 12;
-      default:
-        throw runtime_error("Unknown card rank");
-    }
-  }
-
-  int RankValue(const char rank)
-  {
-    return RankOrder(rank) + 2;
-  }
-
   char RankFromDDSValue(const int value)
   {
     static constexpr char kOrder[] = "23456789TJQKA";
@@ -785,9 +815,23 @@ namespace alpha_mu
     {
       for (int suit = 0; suit < 4; suit++)
       {
-        const int cmp = left.suits[seat][suit].compare(right.suits[seat][suit]);
-        if (cmp != 0)
-          return cmp < 0;
+        const string& sL = left.suits[seat][suit];
+        const string& sR = right.suits[seat][suit];
+        const size_t lenL = sL.size();
+        const size_t lenR = sR.size();
+        const char * const pL = sL.data();
+        const char * const pR = sR.data();
+        const size_t common = (lenL < lenR ? lenL : lenR);
+        for (size_t k = 0U; k < common; k++)
+        {
+          if (pL[k] != pR[k])
+          {
+            return static_cast<unsigned char>(pL[k]) <
+                   static_cast<unsigned char>(pR[k]);
+          }
+        }
+        if (lenL != lenR)
+          return lenL < lenR;
       }
     }
     return false;
@@ -1176,7 +1220,7 @@ namespace alpha_mu
     step.stage = stage;
     step.passed = passed;
     step.detail = detail;
-    explanation.steps.push_back(step);
+    explanation.steps.push_back(std::move(step));
 
     if (! passed && explanation.rejectionStage.empty())
     {
@@ -1203,7 +1247,14 @@ namespace alpha_mu
     const vector<int>& seats,
     const int seat)
   {
-    return find(seats.begin(), seats.end(), seat) != seats.end();
+    const size_t n = seats.size();
+    const int * const p = seats.data();
+    for (size_t i = 0U; i < n; i++)
+    {
+      if (p[i] == seat)
+        return true;
+    }
+    return false;
   }
 
   bool ConstructorConstraintTouchesHiddenSeats(
@@ -1449,7 +1500,29 @@ namespace alpha_mu
   void SortConstructedWorlds(
     vector<ParsedWorld>& worlds)
   {
-    sort(worlds.begin(), worlds.end(), ParsedWorldLess);
+    const size_t n = worlds.size();
+    if (n < 64U)
+    {
+      sort(worlds.begin(), worlds.end(), ParsedWorldLess);
+      return;
+    }
+
+    vector<unsigned> order(n);
+    for (size_t i = 0U; i < n; i++)
+      order[i] = static_cast<unsigned>(i);
+
+    const ParsedWorld * const base = worlds.data();
+    sort(order.begin(), order.end(),
+      [base](const unsigned a, const unsigned b)
+      {
+        return ParsedWorldLess(base[a], base[b]);
+      });
+
+    vector<ParsedWorld> sorted;
+    sorted.resize(n);
+    for (size_t i = 0U; i < n; i++)
+      sorted[i] = std::move(worlds[order[i]]);
+    worlds.swap(sorted);
   }
 
   void PrepareHistoryDerivedConstruction(
