@@ -71,12 +71,39 @@ where no other play beats them in every world.
 3. **Check per-move mu values**: similar mu means the recommendation is weak
 4. **Read world explanations**: understand what drove the filtering
 
-## Limitations
+## Running Alpha-Mu from the command line
 
-- **Depth**: search looks ahead 2-4 half-tricks (deeper is slower)
-- **World count**: at most 64 worlds searched simultaneously
-- **Speed**: ~30-65 s/board at depth 2, ~4000-7500 s/board at depth 3 on M1 Max
-- **Defender model**: defenders assumed to play perfectly in their own world
+Build the standalone production analyzer with `make alpha_mu` (or PGO-optimized
+`make pgo-alpha-mu`), then analyze any standard single-board or multi-board PBN
+file:
+
+```bash
+# Exact trick-maximizing analysis (64 worlds, depth 2, 8 M1 Max P-cores)
+./build/alpha_mu analyze match.pbn --board 1 --depth 2 --worlds 64
+
+# Contract-making probability (classic IMPs / rubber Alpha-Mu) across 128 stratified worlds
+./build/alpha_mu analyze match.pbn --board 1 --depth 3 --worlds 128 \
+  --objective contract --sampling-policy stratified --json
+
+# Batch post-mortem across all boards in a PBN match with external auction constraints
+./build/alpha_mu analyze match.pbn --all --constraints-json auction.json --json
+```
+
+## Capabilities & limitations
+
+- **Objective modes**: supports both **exact tricks** (`--objective exact`,
+  matchpoints / overtricks) and **contract-making probability** (`--objective
+  contract`, IMPs / rubber bridge)
+- **Depth**: practical interactive search from depth 2 through depth 6 tricks
+  (with optional `--time <seconds>` iterative-deepening budget)
+- **World count**: up to **256 simultaneous worlds** with canonical or
+  stratified deterministic sampling (`--sampling-policy stratified`)
+- **Speed (Apple M1 Max, 8 P-cores, PGO + Full LTO)**: ~0.27–0.34 s/board at
+  depth 2 (32 worlds), ~0.32–0.36 s/board at depth 3 (64 worlds), ~0.36–0.46 s
+  at depth 4 (64 worlds), ~1.48 s at depth 5 (64 worlds, contract), and
+  ~0.64–0.73 s across 256 stratified worlds
+- **Defender model**: defenders are assumed to play double-dummy perfectly in
+  their own world (the standard Alpha-Mu / strategy-fusion upper bound)
 
 ## Terminology
 

@@ -42,24 +42,28 @@ The implementation follows two papers:
 
 ### `WorldMask`
 
-A 64-bit bitmask representing a subset of possible worlds. Each bit position
-corresponds to one world in the compacted world vector. All world-set operations
-(union, intersection, count, iteration) operate on this mask.
+A 4-word (`uint64_t words[4]`, `kMaxWorlds = 256`) bitmask representing a subset
+of possible worlds. Each bit position corresponds to one world in the compacted
+world vector. Single-word fast paths run whenever `count <= 64`, while `65..256`
+world sets use all four 64-bit words.
 
-**Invariant**: `WorldMask` is backed by a single `uint64_t`, so at most 64
-worlds may be active in any bridge search state.
+**Invariant**: `count <= WorldMask::kMaxWorlds` (`256`), and all bits at
+positions `>= count` are always zero.
 
 ### `OutcomeVector`
 
-A per-world outcome array with a validity mask (`FixedOutcomeValues` + `WorldMask`).
-In `EXACT_TRICKS` mode, `values[i]` holds the exact number of tricks Max makes in
-world `i`. In `CONTRACT_TARGET` mode (`isBinary == true`), `winBits` is a `uint64_t`
-bitmask recording which worlds achieve `contractTargetTricks`, enabling 1-cycle
-64-bit bitwise `Dominates`, `MinWith`, `RestrictToUseful`, `CompleteOptimistically`,
-`UsefulWorlds`, `WinsAll`, and `Mean` operations alongside synchronized `values`.
+A stack-allocated `alignas(128)` per-world outcome array (`int8_t values[256]`)
+with a 4-word `WorldMask valid` and a 4-word `WorldMask winMask`. In
+`EXACT_TRICKS` mode, `values[i]` holds the exact number of tricks Max makes in
+world `i` (accelerated by 4-vector `<=64` or 16-vector `>64` ARM64 NEON
+`int8x16_t` kernels). In `CONTRACT_TARGET` mode (`isBinary == true`), `winMask`
+records which worlds achieve `contractTargetTricks`, enabling branchless 1-word
+or 4-word bitwise `Dominates`, `MinWith`, `RestrictToUseful`,
+`CompleteOptimistically`, `UsefulWorlds`, `WinsAll`, and `Mean` operations
+alongside synchronized `values`.
 
 **Invariant**: every set bit in `valid` must correspond to an active world in
-the enclosing search state, and `winBits` is always a subset of `valid.bits`.
+the enclosing search state, and `winMask` is always a subset of `valid`.
 
 ### `ParetoFront`
 
@@ -75,17 +79,20 @@ front has one dominating the other on all valid worlds simultaneously.
 The full state for one bridge-backed alpha-mu search node: the set of worlds,
 each world's card distribution, the current trick state, the active-world mask,
 the payoff `objective` (`ALPHA_MU_OBJECTIVE_EXACT_TRICKS` or
-`ALPHA_MU_OBJECTIVE_CONTRACT_TARGET`), and `contractTargetTricks`.
+`ALPHA_MU_OBJECTIVE_CONTRACT_TARGET`), and `contractTargetTricks`. Internally,
+search compiles `BridgeState` into template-specialized `FastBridgeEngine<64>`
+(`<= 64` worlds) or `FastBridgeEngine<256>` (`65..256` worlds) with identical
+mathematical semantics.
 
-**Invariant**: `worlds.size()` must match `possibleWorlds.count`, and
-`activeWorlds` must be a subset of the compacted world vector indices.
+**Invariant**: `worlds.size()` must match `possibleWorlds.count`, `count <= 256`,
+and `activeWorlds` must be a subset of the compacted world vector indices.
 
 ### `BridgeTranspositionTable`
 
 A thread-safe, 256-shard, 4-way set-associative transposition table structured as
 128-byte Apple Silicon cache-line-aligned `BridgeTTBucket` buckets (`4 × 32`-byte
 `BridgeTTEntry` ways, `128 MB` default via `ALPHA_MU_TT_MB`), keyed by
-`(hash, worldMaskBits)` (including `contractTargetTricks` in Zobrist hashing when
+`(hash, worldMaskHash)` (including `contractTargetTricks` in Zobrist hashing when
 in `CONTRACT_TARGET` mode) with `depth`, `generation`, `TTBoundType`
 (`TT_BOUND_EXACT`, `TT_BOUND_LOWER`, `TT_BOUND_UPPER`, `TT_BOUND_MOVE_ONLY`), and
 `bestMove`. Each shard owns an `alignas(128)` `AlphaMuSpinLock` (`os_unfair_lock`
@@ -104,8 +111,8 @@ candidate move preceding the incumbent best move under `BridgeMoveLess` requires
 deterministic tie-breaking, and Min nodes cutting against `SharedRootFrontBound`
 materialize local optimistic values across all reachable `usefulWorlds` so
 ancestor `MinWith` backups never mistake pruned worlds for impossible worlds.
-ancestor context. `TT_BOUND_MOVE_ONLY` entries supply internal move ordering
-across iterative deepening without returning a cached front.
+`TT_BOUND_MOVE_ONLY` entries supply internal move ordering across iterative
+deepening without returning a cached front.
 
 ## Bridge-search invariants
 
@@ -116,7 +123,7 @@ enforced by debug-only assertions.
 
 - `BridgeState.worlds.size()` == `BridgeState.possibleWorlds.count`
 - The active-world mask never mentions a world outside the compacted vector
-- Any bridge search state fits within the 64-world `WorldMask` representation
+- Any bridge search state fits within the 256-world `WorldMask` representation
 
 ### 2. Partial-trick consistency
 
@@ -134,17 +141,23 @@ enforced by debug-only assertions.
 
 ### 4. TT exactness assumptions
 
-- The bridge TT stores practical exact fronts
-- Later optimization-paper cuts must not reuse entries under stronger
-  assumptions without tightening TT key/value semantics first
+- The bridge TT stores exact fronts (`TT_BOUND_EXACT`) and validated cut bounds
+  (`TT_BOUND_LOWER`, `TT_BOUND_UPPER`, `TT_BOUND_MOVE_ONLY`) keyed by full state
+  hash, active-world mask hash, depth, and generation.
+- `TransTableL` cross-leaf retention inside `SolveBoardInternal` only preserves
+  existing DDS TT entries when `sameWorldDeal || (sameCards * 2 >= cardCount)`
+  and `prevWasMidTrick == isMidTrick` (never mixing mid-trick and trick-boundary
+  evaluations or unrelated deals).
 
-### 5. DDS leaf legality
+### 5. DDS leaf legality & 256-slot table cache
 
-- DDS leaf handoff only occurs on legal bridge states
+- DDS leaf handoff only occurs on legal bridge states via direct binary `deal`
+  construction (`MakeFastDDSDeal`), bypassing PBN serialization/parsing.
 - Normalized remaining seat counts agree across all four seats once the
-  current partial trick is accounted for
-- The serialized `dealPBN` leaf state faithfully reflects the bridge
-  continuation state
+  current partial trick is accounted for.
+- Each DDS worker thread's 256-slot `DealTableSlot` cache and `TransTableL::slotAggr[256]`
+  are keyed by `(trump, suitBitmasks[4])` and invalidated cleanly on
+  `TransTableL::ResetMemory()` / `ThreadData::Reset()`.
 
 ## Optimization-paper feature status
 

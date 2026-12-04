@@ -39,6 +39,7 @@ INPUT                  = . \
                          ../src/TransTableL.h \
                          ../src/Scheduler.h \
                          ../src/System.h \
+                         ../src/Init.h \
                          ../src/SolverIF.h \
                          ../src/CalcTables.h \
                          ../src/PlayAnalyser.h \
@@ -64,6 +65,7 @@ INPUT                  = . \
                          ../src/alpha_mu_decision.cpp \
                          ../src/alpha_mu_reporting.cpp \
                          ../src/alpha_mu_support.cpp \
+                         ../src/alpha_mu_main.cpp \
                          ../test/alpha_mu.cpp \
                          ../test/alpha_mu_tests.h \
                          ../test/alpha_mu_tests.cpp

@@ -7,108 +7,24 @@ analysis, from the input hand file through to the final reported recommendation.
 
 ## High-level pipeline
 
-```
-Hand file + play prefix
-        |
-        v
-+---------------------------+
-| Play-derived base state   |  BuildInformationStateFromPlay()
-| (visible cards, history,  |
-|  follow-suit facts)       |
-+---------------------------+
-        |
-        v
-+---------------------------+
-| Override application      |  ApplyInformationOverrides()
-| (bidding constraints,     |
-|  plausibility hints)      |
-+---------------------------+
-        |
-        v
-+---------------------------+
-| Constructor-local pruning |  ConstructCandidateWorldsFromHistory()
-| (card ownership, suit     |
-|  lengths, HCP, voids)     |
-+---------------------------+
-        |
-        v
-+---------------------------+
-| Staged world pipeline     |  BuildDecisionWorldPipeline()
-|                           |
-|  1. Known-card checks     |
-|  2. Bidding checks        |
-|  3. Follow-suit checks    |
-|  4. History replay        |
-|  5. Current-trick replay  |
-|  6. Deduplication         |
-|  7. Downselection (cap)   |
-+---------------------------+
-        |
-        v
-+---------------------------+
-| Compacted bridge state    |  MakeBridgeStateFromInformationState()
-| (<=64 worlds, WorldMask)  |
-+---------------------------+
-        |
-        v
-+---------------------------+
-| Iterative deepening       |  SolveAlphaMu()
-|                           |
-|  for depth = 1, 2, ...    |
-|    SearchBridgeState()    |
-|    root-cut check         |
-+---------------------------+
-        |
-        v
-+-----------------------------------+
-| Bridge search (recursive)         |  SearchBridgeStateInternal()
-|                                   |
-|  Max node:                        |
-|    for each legal move:           |
-|      apply move                   |
-|      recurse (Min node)           |
-|      union child front into root  |
-|      cut-on-win check             |
-|      deep alpha cut check         |
-|                                   |
-|  Min node:                        |
-|    for each legal move:           |
-|      shrink useful worlds         |
-|      zero-world cut check         |
-|      apply move                   |
-|      recurse (Max node)           |
-|      product/min child front      |
-|    single-world cut check         |
-+-----------------------------------+
-     |              |
-     v              v
-+-----------+  +----------------+
-| TT lookup |  | DDS leaf call  |
-| (hit =>   |  | SolveBoardPBN  |
-|  return   |  | => leaf front  |
-|  stored   |  +----------------+
-|  front)   |
-+-----------+
-        |
-        v
-+---------------------------+
-| Root front                |
-| (per-child outcome        |
-|  vectors, mu values)      |
-+---------------------------+
-        |
-        v
-+---------------------------+
-| Decision reporting        |
-|                           |
-| - Recommended move        |
-| - Alternative moves       |
-| - Per-world outcomes      |
-| - World summaries         |
-| - Stage counts            |
-| - Timing splits           |
-| - Plausibility ranking    |
-+---------------------------+
+```mermaid
+flowchart TD
+    IN["PBN Board(s) + Play Prefix + CLI / C / C++ Request"]
+    BASE["Play-derived base state<br/>BuildInformationStateFromPlay()"]
+    OVR["Override application<br/>bidding constraints, plausibility hints, sampling policy"]
+    GEN["Constructor-local pruning &amp; Staged pipeline<br/>BuildDecisionWorldPipeline()<br/>known cards -&gt; bidding -&gt; follow-suit -&gt; history -&gt; trick -&gt; dedup -&gt; canonical/stratified sample (1..256)"]
+    COMP["Compact bitboard state<br/>FastBridgeEngine&lt;64 | 256&gt; + 4-word WorldMask"]
+    ID["Iterative Deepening (depth = 1..D, time budget)<br/>Pooled 256-shard vm_allocate BridgeTranspositionTable"]
+    YBWC["YBWC Parallel Root + AlphaMuWorkerPool (8 M1 Max P-cores)<br/>Elder Brother first -&gt; dispatch_apply siblings with SharedRootFrontBound"]
+    SEARCH["FastBridgeSearch&lt;MaxW&gt;<br/>Equivalent-card collapsing, TT/killer/history ordering,<br/>NEON 4x/16x OutcomeVector &amp; 4-word binary winMask"]
+    TT["256-shard 4-way BridgeTTBucket<br/>(EXACT / LOWER / UPPER / MOVE_ONLY)"]
+    LEAF["256-stripe BridgeDDSLeafCache -&gt; Binary SolveBoard()<br/>worldIndex % workers pinning, 256-slot DealTableSlot,<br/>TransTableL::slotAggr[256], 32B relRanksType, cross-leaf TT retention"]
+    OUT["Decision Report / RFC 8259 JSON / C ABI Result<br/>Chosen move, mu, weighted score, alternatives, timings, explanations"]
+
+    IN --> BASE --> OVR --> GEN --> COMP --> ID --> YBWC --> SEARCH
+    SEARCH <--> TT
+    SEARCH --> LEAF --> SEARCH
+    YBWC --> OUT
 ```
 
 ## Phase timing splits
@@ -117,14 +33,12 @@ The decision-point path collects timing for the following phases:
 
 | Phase | What it measures | Reported as |
 | --- | --- | --- |
-| World generation | Constructor + staged pipeline | `world_gen_seconds` |
-| Bridge search (total) | All recursive search time | `search_seconds` |
-| DDS leaf calls | Time inside `SolveBoardPBN` | `dds_leaf_seconds` |
-| Bridge search (excluding DDS) | Search control, front ops, state copy | `search_seconds - dds_leaf_seconds` |
+| World generation | Constructor + staged pipeline + stratified/canonical sampling | `world_gen_seconds` |
+| Bridge search (total) | All recursive search time (YBWC root + tree + DDS leaves) | `search_seconds` |
+| DDS leaf calls | Time inside binary `SolveBoard` + `BridgeDDSLeafCache` miss batches | `dds_leaf_seconds` |
+| Bridge search (excluding DDS) | Search control, NEON front ops, TT probes, bitboard transitions | `search_seconds - dds_leaf_seconds` |
 
-On measured workloads, DDS leaf evaluation dominates: typically 85-95% of total
-search time is spent inside DDS `ABsearch*` calls. Front operations, world
-filtering, and bridge-state copy are minor.
+On M1 Max after Phases 1–6 (binary `SolveBoard`, 256-stripe leaf cache, 8 P-core YBWC + leaf parallelism, 32-byte `relRanksType`, 256-slot `DealTableSlot` + `slotAggr`, and cross-leaf `TransTableL` retention), `play_board3_depth2_w32` drops from **22.39 s** (baseline) to **~0.50 s** total (`~0.14 s` search / `~0.11 s` DDS leaves in exact mode; `~0.08 s` search in contract-target mode), with world generation (`~0.35 s` over 184,756 raw deals) now accounting for most of the remaining wall time on shallow depth-2 searches.
 
 ## Key data transformations
 
@@ -134,10 +48,11 @@ filtering, and bridge-state copy are minor.
 Raw deal + play history
     => ParsedWorld candidates (full 52-card distributions)
     => Constructor-local pruning (reject impossible candidates early)
-    => Staged filtering (ordered hard checks)
-    => Deduplicated survivors
-    => Downselected to budget
-    => Compacted to WorldMask-indexed vector
+    => Staged filtering (ordered hard checks: known cards, bidding, follow-suit, history, trick)
+    => Zero-allocation deduplication (ParsedWorldLess / ParsedWorldEqual)
+    => Canonical or stratified downselection (ALPHA_MU_SAMPLING_AUTO / CANONICAL / STRATIFIED, 1..256 worlds)
+    => Compacted to 4-word WorldMask-indexed CompactWorld[MaxW] array
+```
 ```
 
 ### Bridge search

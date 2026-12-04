@@ -169,8 +169,8 @@ This backend is optimized for lower memory use and simpler incremental growth.
 
 ### `TransTableL` internals
 
-- `distHashType`
-  - Small hash bucket keyed by compact hand-distribution signature.
+- `distHashType` (`alignas(128)`)
+  - 128-byte Apple Silicon cache-line-aligned hash bucket keyed by compact hand-distribution signature (with `__builtin_prefetch` on lookup).
 - `posSearchType`
   - One keyed distribution entry inside a bucket.
 - `winMatchType`
@@ -181,6 +181,8 @@ This backend is optimized for lower memory use and simpler incremental growth.
   - Page of allocatable TT blocks.
 - `harvestedType`
   - Reclaimed blocks ready for reuse.
+- `slotAggr[256]` (`TransTableL.h` / `ThreadData::DealTableSlot[256]` in `src/Memory.h`)
+  - 256-slot LRU per-thread lookup cache binding prebuilt `rel[8192]` (using compact 32-byte `relRanksType`, `256 KB` L2-resident per slot) and `aggr[8192]` tables via O(1) pointer swaps when switching among up to 256 Alpha-Mu worlds, paired with cross-leaf TT retention in `SolveBoardInternal`.
 
 This backend is optimized for speed and cache reuse on larger memory budgets.
 
@@ -200,38 +202,60 @@ Returned by the scheduler for batch runs:
 Although public, this structure is also operationally important to the internal
 architecture because it summarizes the compiled threading and memory setup.
 
-## Alpha-mu structures (`src/alpha_mu_core.h`)
+## Alpha-mu structures (`include/alpha_mu/api.h`, `src/alpha_mu_core.h`)
 
 ### World and value structures
 
 - `WorldMask`
-  - Bitmask of active possible worlds (`count <= 64`, enforced at runtime).
-  - Repository invariant: bridge search compacts to at most 64 active worlds.
+  - 4-word (`uint64_t words[4]`, `kMaxWorlds = 256`) bitmask of active possible
+    worlds, with single-word fast paths when `count <= 64`.
+  - Repository invariant: bridge search compacts to at most 256 active worlds.
+
+- `CompactWorld`, `FastBridgeState<MaxW>` (`src/alpha_mu_bridge.cpp`)
+  - 32-byte bitboard world (`uint16_t suit[4][4]` matching DDS `remainCards`)
+    and template-specialized zero-heap search state (`FastBridgeEngine<64>` for
+    `<= 64` worlds, `FastBridgeEngine<256>` for `65..256` worlds) with O(1)
+    incremental Zobrist hashing.
 
 - `FixedOutcomeValues`, `OutcomeVector`
-  - Stack-allocated `alignas(64)` `int8_t[64]` array of per-world trick counts
-    plus validity `WorldMask` (zero heap allocations).
-  - Accelerated with ARM64 NEON 16-lane SIMD for `Dominates`, `MinWith`,
-    `WinsAll`, and `Mean`.
+  - Stack-allocated `alignas(128)` `int8_t[256]` array of per-world trick counts
+    plus 4-word `WorldMask valid` and 4-word `WorldMask winMask` (zero heap
+    allocations).
+  - Accelerated with ARM64 NEON 16-lane SIMD (4 vectors for `<= 64` worlds,
+    16 vectors for `65..256` worlds) for `Dominates`, `MinWith`, `MakeBinary`,
+    `WinsAll`, and `Mean`, plus branchless 1-word / 4-word bitwise paths for
+    `ALPHA_MU_OBJECTIVE_CONTRACT_TARGET`.
 
 - `ParetoFront`
   - Non-dominated set of `OutcomeVector` values with in-place swap-remove
-    dominance maintenance.
-  - Max nodes union fronts.
-  - Min nodes form pairwise per-world minima and Pareto-reduce.
+    dominance maintenance, `StrictlyDominatesFront()` for deterministic YBWC
+    tie-breaking, and `ThresholdFrontToContractTarget()` for contract-target
+    projection.
+  - Max nodes union fronts (`MaxMerge`).
+  - Min nodes form pairwise per-world minima and Pareto-reduce (`MinProduct`).
 
-### Search and TT structures
+### Search, Concurrency, and TT structures
 
 - `TTEntry`, `TranspositionTable`
   - Toy-search exact-front table keyed by node/depth/useful-world state.
 
-- `BridgeTTEntry`, `BridgeTranspositionTable`
-  - Bridge search transposition table storing `(hash, worldMaskBits, depth,
-    boundType, front)` with depth-aware validation (`kTTExactTerminalDepth =
-    255` for true terminal / single-world exact fronts).
+- `BridgeTTEntry`, `BridgeTTBucket`, `BridgeTranspositionTable`
+  - Thread-safe 256-shard, 4-way set-associative transposition table
+    (`alignas(128)` `BridgeTTBucket` = `4 × 32`-byte ways per M1 Max L2 cache
+    line), backed by Mach `vm_allocate` zero-fill-on-demand memory (`128 MB`
+    default, configurable via `ALPHA_MU_TT_MB`), per-shard `os_unfair_lock` +
+    `std::deque<ParetoFront>` pools, O(shards) generation-counter `Clear()`,
+    depth-aware `EXACT` / `LOWER` / `UPPER` / `MOVE_ONLY` bounds, and `bestMove`
+    ordering hints.
+
+- `AlphaMuWorkerPool`, `SharedRootFrontBound` (`src/alpha_mu_bridge.cpp`)
+  - Non-oversubscribing global M1 Max P-core worker slot allocator and
+    thread-safe incumbent root front bound coordinating Young Brothers Wait
+    Concept (YBWC) parallel root search with parallel DDS leaf evaluation.
 
 - `DDSDealCacheKey`, `BridgeDDSLeafCache`
-  - Lossless 40-byte binary DDS `deal` key and striped 2-way set-associative
+  - Lossless 40-byte binary DDS `deal` key (disambiguating exact and
+    zero-window `ddsTarget` queries) and 256-stripe 2-way set-associative
     thread-safe cache for single-world `SolveBoard` scores across branches and
     iterative-deepening passes.
 

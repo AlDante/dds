@@ -12,6 +12,57 @@ _Entries that include a `Timing stabilization` section use warmup runs plus adap
 
 _If an entry includes `Graph outliers`, those workload values remain recorded below but are shown as hollow X markers and excluded from the corresponding trend line in the graph._
 
+## 2026-12-04 — Alpha-Mu M1 Max Phase 6 & Phase 7 Final Acceptance Audit (256-World Engine, Stratified Sampling, Standalone CLI, PGO + Full LTO, Full Sanitizer & Doxygen Gate)
+
+- Captured artifacts:
+  - `test/build/full_alpha_mu_runs/20261204-162254/` (Standard Release: `-O3 -flto=full -mcpu=apple-m1`, 5 repeats)
+  - `test/build/full_alpha_mu_runs/20261204-162334/` (PGO + Full LTO: `make pgo-alpha-mu`, 5 repeats)
+  - `test/build/perf_runs/list9_depth2_board8_20261204-162805.log` (`make perf-bench`, 8 board workers, `mismatches=0`)
+- Platform: Apple M1 Max macOS host (`8` P-cores + `2` E-cores, `32 GB` unified RAM), `arm64`, Apple Clang 21.0, C++17 (`-O3 -flto=full -mcpu=apple-m1` + PGO)
+- **Baseline → Final End-to-End Progression (`play_board3_depth2_w32`, 32 worlds, 184,756 raw deals):**
+
+| Milestone | Subprocess Median (`EXACT`) | Search Time (`EXACT`) | Search Time (`CONTRACT=9`) | End-to-End Speedup (`EXACT`) | Search Speedup (`EXACT` / `CT=9`) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| **Baseline (`v2.10.0`)** | `22.392 s` | `17.016 s` | — | `1.00x` | `1.0x` / — |
+| **Phase 1** (Binary DDS + 8 P-core GCD leaves + leaf cache) | `9.29 s` | `3.32 s` | — | `2.41x` | `5.1x` / — |
+| **Phase 2** (Bitboard `FastBridgeState` + NEON + O(1) Zobrist) | `4.06 s` | `3.44 s` | — | `5.52x` | `4.9x` / — |
+| **Phase 3** (Zero-window `CONTRACT_TARGET` + equiv. cards + ordering + TT bounds) | `3.29 s` | `2.09 s` | `0.99 s` | `6.81x` | `8.1x` / `17.2x` |
+| **Phase 4** (YBWC parallel root + 256-shard `vm_allocate` TT + P-core pool) | `0.858 s` | `0.247 s` | `0.150 s` | `26.08x` | `68.9x` / `113.4x` |
+| **Phase 5** (64-slot DDS table cache + 32B `relRanksType` + GCD worlds + PGO) | `0.299 s` | `0.045 s` | `0.036 s` | `74.97x` | `378x` / `473x` |
+| **Phase 6/7 Final (256-world `FastBridgeEngine<64\|256>` + 256-slot DDS cache, Std Release)** | `0.337 s` (min `0.296 s`) | `0.067 s` | — | `66.51x` | `254x` / — |
+| **Phase 6/7 Final (256-world `FastBridgeEngine<64\|256>` + 256-slot DDS cache, PGO + LTO)** | **`0.336 s`** (min `0.281 s`, internal **`0.292 s`**) | **`0.057 s`** | **`0.035 s`** | **`66.6x`–`76.7x`** | **`298.5x` / `486.2x`** |
+
+- **Frozen Benchmark (`test/full_alpha_mu_benchmark.py --repeats 5`):**
+  - `play_board1_depth2_w32`: Baseline `0.0518 s` → Standard Release **`0.008802 s`** (`5.89x`) → PGO + Full LTO **`0.008433 s`** (`6.14x`).
+  - `play_board3_depth2_w32`: Baseline `22.392 s` → Standard Release **`0.336665 s`** (`66.51x`) → PGO + Full LTO **`0.336146 s`** (`66.61x`, min `0.281426 s`).
+- **Complete M1 Max Scaling Ladder (`hands/alpha_mu_play.txt` Board 3, PGO + Full LTO, 3-repeat median, deterministic `spades 6` on every configuration):**
+
+| Workload | Total Wall | World Gen | Search | DDS Leaves | Search Nodes | Leaf Calls |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `d=2, W=32, EXACT, w=1` | `0.315 s` | `0.235 s` | `0.055 s` | `0.033 s` | `2,625` | `617` |
+| `d=2, W=32, EXACT, w=8` | `0.292 s` | `0.233 s` | `0.057 s` | `0.041 s` | `2,625` | `618` |
+| `d=2, W=32, CT=9, w=8` | `0.267 s` | `0.231 s` | `0.035 s` | `0.020 s` | `1,633` | `235` |
+| `d=3, W=64, EXACT, w=8` | `0.360 s` | `0.227 s` | `0.128 s` | `0.073 s` | `18,723` | `1,868` |
+| `d=3, W=64, CT=9, w=8` | `0.320 s` | `0.227 s` | `0.091 s` | `0.046 s` | `9,785` | `343` |
+| `d=4, W=64, EXACT, w=8` | `0.456 s` | `0.224 s` | `0.231 s` | `0.093 s` | `103,886` | `6,984` |
+| `d=4, W=64, CT=9, w=8` | `0.358 s` | `0.226 s` | `0.135 s` | `0.036 s` | `41,018` | `4,021` |
+| `d=5, W=64, CT=9, w=8` | `1.480 s` | `0.226 s` | `1.251 s` | `0.316 s` | `1,287,107` | `16,849` |
+| `d=6, W=64, CT=9, w=8` | `7.267 s` | `0.227 s` | `7.034 s` | `1.862 s` | `8,527,033` | `18,892` |
+| `d=2, W=128, EXACT, w=8 (strat)` | `0.610 s` | `0.233 s` | `0.372 s` | `0.315 s` | `10,272` | `3,152` |
+| `d=2, W=256, EXACT, w=8 (strat)` | `0.638 s` | `0.236 s` | `0.401 s` | `0.349 s` | `12,012` | `4,099` |
+| `d=3, W=128, CT=9, w=8 (strat)` | `0.531 s` | `0.238 s` | `0.292 s` | `0.184 s` | `52,264` | `9,967` |
+| `d=3, W=256, CT=9, w=8 (strat)` | `0.725 s` | `0.231 s` | `0.494 s` | `0.340 s` | `58,570` | `13,255` |
+
+- **Additional Verification & Correctness Gates (all PASS):**
+  - `make check` (`transtable_failure` + `regression_api` on `list10.txt`): PASS
+  - `make perf-check` (`dtest solve list10` = `110 ms`, `regression_api`, `alpha_mu list9` serial `mismatches=0`): PASS
+  - `make perf-bench` (`list9` depth 2, 8 board workers = `0.010136 s`, `mismatches=0`): PASS
+  - `dtest -f ../hands/list100.txt -s solve`: `709 ms` user (`7.09 ms/hand`, Standard Release)
+  - Full `test/build/alpha_mu` & `bridge_dds` test suites (100+ tests, Phases 0–6): PASS
+  - Standalone `./build/alpha_mu` CLI (`--version`, `analyze`, `--all`, `--objective contract`, `--sampling-policy stratified`, `--json`) + CMake Release build (`libdds.dylib` + `alpha_mu`): PASS
+  - Sanitizers: `make asan-check` + ASan `alpha_mu`, `make ubsan-check` + UBSan `alpha_mu`, `make tsan-check` + TSan `alpha_mu` (8-worker 32-world & 128-world stratified solve): **0 errors, 0 UB, 0 data races**
+  - Documentation: `make docs` (Doxygen 1.14.0): **`2.4 s`, 0 warnings**
+
 ## 2026-12-03 — Alpha-Mu M1 Max Phase 5 (DDS 64-slot `DealTableSlot`/`slotAggr` cache, 32-byte `relRanksType`, 128B `distHashType` alignment & prefetch, GCD world pipeline, NEON `MakeBinary` & automated PGO + Full LTO)
 
 - Captured artifacts:
@@ -22,8 +73,8 @@ _If an entry includes `Graph outliers`, those workload values remain recorded be
   - **Finding 1 (DDS per-leaf table rebuild & TT reset churn):** On multi-world Alpha-Mu leaves, `SolveBoardInternal` saw differing `suit[h][s]` across worlds on the same worker thread, repeatedly rebuilding `8,192`-entry `rel[8192]` (`960 KB`) and `TransTableL::aggr[8192]` (`64 KB`) tables via `SetDealTables()` + `TransTableL::Init()` and triggering unnecessary `ResetMemory(RESET_NEW_DEAL)` sweeps.
   - **Finding 2 (World generation bottleneck — >75% of shallow-depth runtime):** `ConstructHistoryDerivedWorldsRec` and `BuildDecisionWorldPipeline` performed single-threaded constraint checks, full string canonicalization, and sorting across `184,756` candidate worlds (~`0.61–0.85 s`).
 - Changes implemented and verified:
-  - **Compact 32-Byte `relRanksType` & Fast `SetDealTables` (`src/dds.h`, `src/Init.cpp`):** Shrunk `relRanksType` from `120 B` (`absRank[15][4]`) to `32 B` (`absRank[4][4]`, power-of-2 stride for the 3 top relative ranks actually queried by DDS), cutting `rel[8192]` from `960 KB` to `256 KB` (fitting inside M1 Max L2 cache) and eliminating the inner $O(\text{weight})$ shift loop in `SetDealTables()`.
-  - **64-Slot Per-World Lookup Cache & Cross-Leaf TT Retention (`src/Memory.h`, `src/Init.h`, `src/Init.cpp`, `src/SolverIF.cpp`, `src/TransTable.h`, `src/TransTableL.h`, `src/TransTableL.cpp`):** Added 64-slot LRU `ThreadData::DealTableSlot` (`SelectOrBuildDealTables`) paired with `TransTableL::slotAggr[64]` (`InitAndBindSlot` / `BindSlot`) so switching among up to `64` Alpha-Mu worlds binds prebuilt `rel` and `aggr` tables via $O(1)$ pointer swaps, while `SolveBoardInternal` retains `TransTableL` entries whenever `sameWorldDeal || (sameCards * 2 >= cardCount)` and `prevWasMidTrick == isMidTrick`.
+  - **Compact 32-Byte `relRanksType` & Fast `SetDealTables` (`src/dds.h`, `src/Init.cpp`):** Shrunk `relRanksType` from `120 B` (`absRank[15][4]`) to `32 B` (`absRank[4][4]`, power-of-2 stride for the 3 top relative ranks actually queried by DDS), cutting `rel[8192]` from `960 KB` to `256 KB` (fitting inside M1 Max L2 cache) and eliminating the inner `O(weight)` shift loop in `SetDealTables()`.
+  - **64-Slot Per-World Lookup Cache & Cross-Leaf TT Retention (`src/Memory.h`, `src/Init.h`, `src/Init.cpp`, `src/SolverIF.cpp`, `src/TransTable.h`, `src/TransTableL.h`, `src/TransTableL.cpp`):** Added 64-slot LRU `ThreadData::DealTableSlot` (`SelectOrBuildDealTables`) paired with `TransTableL::slotAggr[64]` (`InitAndBindSlot` / `BindSlot`) so switching among up to `64` Alpha-Mu worlds binds prebuilt `rel` and `aggr` tables via `O(1)` pointer swaps, while `SolveBoardInternal` retains `TransTableL` entries whenever `sameWorldDeal || (sameCards * 2 >= cardCount)` and `prevWasMidTrick == isMidTrick`.
   - **128-Byte Cache-Line-Aligned `TransTableL::distHashType` & Prefetch (`src/TransTableL.h`, `src/TransTableL.cpp`):** Aligned `distHashType` (`alignas(128)`) and `TTroot` bucket arrays to 128-byte M1 Max L2 cache lines and added `__builtin_prefetch` on `TTroot` buckets prior to linear distribution scan.
   - **GCD Parallel World Pipeline & NEON `OutcomeVector::MakeBinary` (`src/alpha_mu_worlds.cpp`, `src/alpha_mu_core.h`, `src/alpha_mu_bridge.cpp`, `src/alpha_mu_support.cpp`, `src/alpha_mu_decision.cpp`):** Pre-filtered `activePruningConstraints`, eliminated redundant string copies in `ConstructHistoryDerivedWorldsRec`, parallelized `BuildDecisionWorldPipeline` across M1 Max P-cores via GCD (`dispatch_apply` with `QOS_CLASS_USER_INITIATED`, cutting `184,756`-world pipeline time to **`0.223 s`**), and vectorized `OutcomeVector::MakeBinary` using ARM64 NEON `vcgeq_u8` + pairwise bitmask reduction.
   - **Automated PGO + Full LTO Pipeline (`Makefile`, `src/Makefile`, `test/Makefiles/Makefile_Mac_clang`, `test/full_alpha_mu_benchmark.py --pgo`):** Enabled `-flto=full` across `libdds.so` and `alpha_mu` and added single-command `make pgo-alpha-mu` (`build-pgo-generate` training across `EXACT_TRICKS` + `CONTRACT_TARGET` + `benchmark_alpha` + `dtest`, `xcrun llvm-profdata merge`, clean `build-pgo-use` rebuild to avoid LTO `ProfileSummary` conflicts, and automatic `regression_api` verification).
